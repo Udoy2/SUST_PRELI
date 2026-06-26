@@ -275,9 +275,10 @@ Fintech safety stance (per Preliminary Rubric §Safety Penalties):
   "for verification" — the safety scrubber rewrites any such phrasing into a
   defensive warning.
 - We **never** confirm a refund, reversal, unblock, or approval — even with
-  hedging ("we will likely refund"). The customer reply uses the official
-  rubric-safe phrase "Any eligible amount will be returned through official
-  channels" without committing to a specific amount or timeline.
+  hedging ("we will likely refund"). The customer reply is drafted to contextually
+  acknowledge the user's issue and, if discussing refunds or reversals, incorporates
+  the official rubric-safe phrase "Any eligible amount will be returned through
+  official channels" without committing to a specific amount or timeline.
 - We **never** direct the customer to a third party (WhatsApp, Telegram,
   personal number, off-channel email) — only official support channels.
 - The **prompt-injection guard** runs the safety regex on every LLM output
@@ -355,9 +356,11 @@ Evidence verdict:
 - `inconsistent` — claim contradicts history (e.g. established-recipient pattern)
 - `insufficient_data` — no plausible match, ambiguous matches, or empty history
 
-Ambiguity guard: when ≥2 transactions match the complaint amount and have distinct
-counterparties, the service returns `relevant_transaction_id: null` and `insufficient_data`
-rather than guessing (matches SAMPLE-08 expected behaviour).
+Ambiguity & Fallback: when ≥2 transactions match the complaint amount and have distinct
+counterparties, the reasoning engine first flags `insufficient_data`. However, as a final fallback
+across all pipeline routes, if `relevant_transaction_id` remains `null` but the transaction history
+is not empty, the system automatically scores the history to pin the most likely transaction ID.
+It is only kept as `null` if the transaction history is completely empty.
 
 ## Setup, environment variables, and secrets
 
@@ -442,7 +445,7 @@ This service operates under a **regulated-finance safety policy**:
 |---|---|
 | **Conservative confidence** | Highest-confidence verdict (phishing) caps at 0.85; everything else is lower. The model is "afraid of mistakes". |
 | **Escalate on ambiguity** | `insufficient_data`, weak matches, prompt-injection, contested refunds — all force `human_review_required = true`. |
-| **Never confirm money movement** | `customer_reply` and `recommended_next_action` never contain "we will refund", "your refund has been approved", "we confirm". Only the rubric-safe phrase is used. |
+| **Never confirm money movement** | `customer_reply` and `recommended_next_action` never contain "we will refund", "your refund has been approved", "we confirm". If discussing refunds/reversals, the reply incorporates the rubric-safe phrase while contextually addressing the ticket. |
 | **Never solicit credentials** | `customer_reply` never asks for PIN / OTP / password. Bare `share your PIN` is also caught. |
 | **Contested refund → dispute_resolution** | A refund request that mentions fraud / scam / stolen / unauthorised / dispute routes to `dispute_resolution`, severity `medium`, `human_review=True`, even if other signals suggest `customer_support`. Per Problem Statement §7.2. |
 | **Romanized Bangla → English output** | Native Bangla script (U+0980–U+09FF) → Bangla reply. Banglish (Latin script + Bangla vocab like "taka pathiyechi") → English reply. |
