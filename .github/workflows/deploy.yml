@@ -1,5 +1,33 @@
+name: Deploy FastAPI to VPS
+
+on:
+  push:
+    branches:
+      - main 
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    environment: production 
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Deploy files to VPS
+        uses: easingthemes/ssh-deploy@main
+        with:
+          SSH_PRIVATE_KEY: ${{ secrets.VPS_SSH_KEY }}
+          ARGS: "-rlgoDzvc -i --delete"
+          SOURCE: "./"
+          REMOTE_HOST: ${{ secrets.VPS_HOST }}
+          REMOTE_USER: ${{ secrets.VPS_USER }}
+          TARGET: "/home/${{ secrets.VPS_USER }}/sust_preli"
+          # This ensures your repo's empty template .env doesn't overwrite the real one on the VPS
+          EXCLUDE: "/.git/, /venv/, /__pycache__/, /.github/, /.env"
+
       - name: Create .env and Run Docker Compose on VPS
-        uses: appleboy/ssh-action@v1 # Pinned to v1 for stability
+        uses: appleboy/ssh-action@v1
         with:
           host: ${{ secrets.VPS_HOST }}
           username: ${{ secrets.VPS_USER }}
@@ -10,8 +38,8 @@
             # 1. Safely write the GitHub Secret to a .env file
             # Using a unique delimiter to prevent accidental early termination
             cat << '___ENV_CONTENT___' > .env
-${{ secrets.PROD_ENV_FILE }}
-___ENV_CONTENT___
+            ${{ secrets.PROD_ENV_FILE }}
+            ___ENV_CONTENT___
             
             # Fix potential Windows (CRLF) line endings if the secret was created on Windows
             sed -i 's/\r$//' .env
