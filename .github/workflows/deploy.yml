@@ -25,7 +25,7 @@ jobs:
           TARGET: "/home/${{ secrets.VPS_USER }}/sust_preli"
           EXCLUDE: "/.git/, /venv/, /__pycache__/, /.github/, /.env"
 
-      - name: Build and Run Docker Compose on VPS
+      - name: Create .env and Run Docker Compose on VPS
         uses: appleboy/ssh-action@master
         with:
           host: ${{ secrets.VPS_HOST }}
@@ -33,6 +33,16 @@ jobs:
           key: ${{ secrets.VPS_SSH_KEY }}
           script: |
             cd /home/${{ secrets.VPS_USER }}/sust_preli
+            
+            # 1. Safely write the GitHub Secret to a .env file
+            # We use a Heredoc with 'EOF' (single quotes) to prevent bash from 
+            # evaluating special characters like $ in your Groq key or DB URLs.
+            cat << 'EOF' > .env
+${{ secrets.PROD_ENV_FILE }}
+EOF
+            chmod 600 .env
+
             docker compose down
             docker compose up -d --build
+            
             docker image prune -f
