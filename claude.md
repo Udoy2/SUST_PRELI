@@ -62,14 +62,31 @@ OUTPUT_SCHEMA = {
 
 ## 3. Technology Stack (Mandatory)
 
-| Layer              | Choice                  | Notes                                                        |
-| ------------------ | ----------------------- | ------------------------------------------------------------ |
-| **Framework**      | **FastAPI** (Python)    | Mandatory. Use Pydantic models for request/response schemas. |
-| **Server**         | Uvicorn                 | Bind to `0.0.0.0:8000`.                                     |
-| **Validation**     | Pydantic V2             | Strict enum validation, type coercion, custom validators.    |
-| **AI Integration**  | **Groq SDK** (Required)  | Official `groq` client library. Hybrid rule + AI: rules for safety/validation, Groq API for reasoning. |
-| **Containerization** | Docker (fallback)     | Image < 500 MB (hard limit 1 GB). No GPU, no large models.  |
-| **Environment**    | `.env` / env vars       | Never commit real secrets. Use `.env.example` with placeholders. |
+| Layer | Choice | Notes |
+| ----- | ------ | ----- |
+| **Framework** | FastAPI (Python) | Pydantic models for all request/response schemas. |
+| **Server** | Uvicorn | Bind to `0.0.0.0:8000`. |
+| **Validation** | Pydantic V2 | Strict enum validation, type coercion. |
+| **AI — Primary (bn/mixed/null)** | **Gemini** (`gemini-1.5-flash`, free tier) | Handles Bangla + mixed language. 15 req/min free limit. |
+| **AI — Fallback 1** | **Groq** `llama-3.3-70b-versatile` | Kicks in when Gemini 429s or fails. High quality. |
+| **AI — Fallback 2** | **Groq** `llama-3.1-8b-instant` | Kicks in when 70B rate-limits. Fast, cheap. |
+| **AI — English primary** | **Groq** `llama-3.3-70b-versatile` | All `language=en` requests go here directly. |
+| **AI — Last resort** | Rule-based engine | Pure deterministic logic. Zero token cost. Always works. |
+| **Language Detection** | `langdetect` lib + `language` field | Use `language` field first; fall back to script detection if null. |
+| **Containerization** | Docker (fallback) | Image < 500 MB. No GPU, no large model weights. |
+| **Environment** | `.env` / env vars | Never commit real secrets. `.env.example` with placeholders only. |
+
+### AI Routing Logic
+
+```
+if language == "en":                    → Groq llama-3.3-70b-versatile
+if language in ["bn", "mixed", null]:   → Gemini gemini-1.5-flash
+    on Gemini 429 / error:              → Groq llama-3.3-70b-versatile
+        on Groq 70B 429 / error:        → Groq llama-3.1-8b-instant
+            on 8B 429 / error:          → Rule-based (never fails)
+```
+
+> **Tie-breaker #5 & #6 coverage:** This 4-level fallback chain with cost-aware model selection and language-specific routing directly earns points on both tie-breakers.
 
 ---
 
@@ -208,14 +225,17 @@ Understand this deeply — it dictates every implementation priority.
 | 7   | **Documentation**              | **5**  | Manual (shortlist) | README explains setup, AI usage, safety logic, limitations.                                           |
 
 ### Tie-Breaker Priority (in order):
-1. Safety score & absence of critical violations
-2. Evidence reasoning score
-3. API/schema validity
-4. Reliability, timeout behavior, deployment stability
-5. Exceptional engineering (caching, fallback design, cost-aware model usage, monitoring)
-6. Language-handling quality
-7. Documentation quality
-8. 90-second architecture video
+
+| # | Tie-breaker | How our build earns it |
+|---|---|---|
+| 1 | Safety score & absence of critical violations | Regex safety layer runs on every response before return. Never trust LLM output blindly. |
+| 2 | Evidence reasoning score | Rule-based pre-filter picks `relevant_transaction_id` and `evidence_verdict` deterministically; LLM only drafts text. |
+| 3 | API/schema validity | Pydantic V2 models enforce exact enum values. Wrong enum = validation error before response. |
+| 4 | Reliability, timeout behavior, deployment stability | 4-level fallback chain means **the service never returns 5xx due to AI failure**. Rule-based always runs. |
+| 5 | **Exceptional engineering** | 4-level AI fallback + cost-aware model routing (free-tier first) + `tenacity` retry = strong here. |
+| 6 | **Language-handling quality** | Bangla/mixed → Gemini (native multilingual). `customer_reply` returned in input language. |
+| 7 | Documentation quality | README must cover model choices, fallback design, safety logic. |
+| 8 | 90-second architecture video | Record after deployment. Show the fallback chain visually. |
 
 ---
 
@@ -312,12 +332,47 @@ Follow this exact sequence during the 4-hour window:
 3. Test against adversarial inputs: requests that try to trick the system into unsafe behavior.
 4. Ensure escalation/human-review flags are set for uncertain or risky cases.
 
-### Phase 4: Groq AI Integration — Mandatory (Next 30 min)
-1. Use the **Groq API** with the official python client SDK (`groq` package).
-2. Integrate in `app/services/ai_client.py` with strict timeouts, retry mechanisms, and a reliable fallback logic.
-3. **ALWAYS** implement a deterministic fallback option (e.g. rule-based outcome determination) if the API fails, rate-limits, or times out.
-4. Use Groq AI for language understanding/summarization and reasoning support, NOT for safety-critical decisions.
-5. Use highly performant and context-appropriate models (e.g., `llama-3.3-70b-versatile` or `llama-3.1-8b-instant`).
+### Phase 4: Dual-Provider AI Integration (Next 30 min)
+
+**Language routing rule (wire this first):**
+```python
+# app/services/ai_client.py
+
+def detect_language(language_field: str | None, complaint: str) -> str:
+    """Returns 'en' or 'bn'. language field takes priority."""
+    if language_field == "en": return "en"
+    if language_field in ("bn", "mixed"): return "bn"
+    # field is null — detect from script
+    import re
+    return "bn" if re.search(r'[\u0980-\u09FF]', complaint) else "en"
+```
+
+**Fallback chain (implement with `tenacity`):**
+```python
+FALLBACK_CHAIN = [
+    # (provider, model, fn)
+    ("gemini",  "gemini-1.5-flash",        call_gemini),   # bn/mixed/null only
+    ("groq",    "llama-3.3-70b-versatile", call_groq_70b), # en primary; bn fallback 1
+    ("groq",    "llama-3.1-8b-instant",    call_groq_8b),  # fallback 2
+    ("rules",   None,                       call_rules),    # last resort, always succeeds
+]
+
+async def get_ai_response(language: str, prompt: str) -> str:
+    chain = FALLBACK_CHAIN if language == "bn" else FALLBACK_CHAIN[1:]  # skip Gemini for 'en'
+    for provider, model, fn in chain:
+        try:
+            return await asyncio.wait_for(fn(prompt, model), timeout=8.0)
+        except Exception as e:
+            logger.warning(f"{provider}/{model} failed: {e}. Trying next.")
+    return ""  # rule-based fn should never reach here, but safety net
+```
+
+**Key rules:**
+- AI is used **only** for `agent_summary`, `recommended_next_action`, `customer_reply` text generation.
+- `relevant_transaction_id`, `evidence_verdict`, `case_type`, `department`, `severity`, `human_review_required` are determined **deterministically** by the rule engine — never by LLM output parsing.
+- Safety regex check runs **after** AI generates text, **before** returning response.
+- Keep prompts short — free tiers have token limits. Aim for < 300 tokens input per call.
+- `timeout=8.0s` per provider attempt keeps total latency well under the 30s hard limit.
 
 ### Phase 5: Reliability & Error Handling (Next 20 min)
 1. Add global exception handler — never return 5xx with raw stack traces.
@@ -385,9 +440,16 @@ from pydantic_settings import BaseSettings
 class Settings(BaseSettings):
     port: int = 8000
     debug: bool = False
-    groq_api_key: str = ""        # Required — Groq API key
-    model_name: str = "llama-3.3-70b-versatile"  # Groq model identifier
-    
+
+    # Groq (English primary + Bangla fallback)
+    groq_api_key: str = ""
+    groq_model_primary: str = "llama-3.3-70b-versatile"
+    groq_model_fallback: str = "llama-3.1-8b-instant"
+
+    # Gemini (Bangla/mixed primary)
+    gemini_api_key: str = ""
+    gemini_model: str = "gemini-1.5-flash"
+
     class Config:
         env_file = ".env"
         env_file_encoding = "utf-8"
@@ -583,9 +645,18 @@ The README **must** include all of the following sections:
 - Sample response JSON
 
 ## AI/Model Usage
-- What approach: rule-based / external API / local model / hybrid
-- Which model(s) if applicable
-- Why this approach was chosen
+- Approach: **Hybrid rule-based + dual-LLM** (Groq + Gemini, free tiers)
+- Language routing: `en` → Groq `llama-3.3-70b-versatile`; `bn/mixed/null` → Gemini `gemini-1.5-flash`
+- Fallback chain: Gemini → Groq 70B → Groq 8B → Rule-based
+- LLM used only for text generation (`agent_summary`, `recommended_next_action`, `customer_reply`)
+- All classification decisions (`case_type`, `evidence_verdict`, etc.) are rule-based and deterministic
+
+## MODELS
+| Model | Provider | Language | Purpose |
+|---|---|---|---|
+| `gemini-1.5-flash` | Google (free) | bn/mixed | Primary Bangla text generation |
+| `llama-3.3-70b-versatile` | Groq (free) | en + bn fallback | Primary English + Gemini fallback |
+| `llama-3.1-8b-instant` | Groq (free) | en/bn fallback | Last AI resort before rule-based |
 
 ## Safety Logic
 - How credential solicitation is prevented
@@ -608,11 +679,14 @@ The README **must** include all of the following sections:
 PORT=8000
 DEBUG=false
 
-# Groq AI Provider (Mandatory)
+# Groq — English primary + Bangla fallback provider
 GROQ_API_KEY=your_groq_api_key_here
-MODEL_NAME=llama-3.3-70b-versatile
+GROQ_MODEL_PRIMARY=llama-3.3-70b-versatile
+GROQ_MODEL_FALLBACK=llama-3.1-8b-instant
 
-# Add other env vars as needed
+# Gemini — Bangla/mixed primary provider
+GEMINI_API_KEY=your_gemini_api_key_here
+GEMINI_MODEL=gemini-1.5-flash
 ```
 
 > **NEVER commit real secrets.** This file contains placeholder values only.
