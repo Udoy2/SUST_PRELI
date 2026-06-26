@@ -1,0 +1,599 @@
+# SUST CSE Carnival 2026 — Codex Community Hackathon: AI/API Preliminary
+
+> **This is the authoritative project context file.**
+> The main problem statement will be injected below once released.
+> Everything else — architecture, constraints, scoring, safety — is locked in.
+
+---
+
+## 1. Competition Context
+
+- **Event:** bKash presents SUST CSE Carnival 2026 — Codex Community Hackathon
+- **Round:** 4-Hour Online Preliminary (AI/API Challenge)
+- **Goal:** Build a **safe, reliable, evidence-grounded AI/API service** that solves the problem statement under time pressure.
+- **Key Principle:** _"A simple, reliable, safe API will score better than a flashy but broken product."_
+
+---
+
+## 2. Problem Statement
+
+> **⚠️ PLACEHOLDER — Paste the full problem statement here once released.**
+>
+> When the problem statement is provided:
+> 1. Identify the **main POST endpoint name** and its exact path.
+> 2. Extract the **input JSON schema** (all fields, types, required/optional).
+> 3. Extract the **output JSON schema** (all fields, types, enum values, constraints).
+> 4. Identify all **business rules**, **decision logic**, **routing/escalation rules**.
+> 5. Identify all **safety rules** (sensitive data, authorization, unsafe actions).
+> 6. Update the `POST_ENDPOINT`, `INPUT_SCHEMA`, and `OUTPUT_SCHEMA` sections below accordingly.
+
+```
+POST_ENDPOINT = "/analyze-ticket"  # UPDATE from problem statement
+INPUT_SCHEMA  = {}                 # UPDATE from problem statement
+OUTPUT_SCHEMA = {}                 # UPDATE from problem statement
+```
+
+---
+
+## 3. Technology Stack (Mandatory)
+
+| Layer              | Choice                  | Notes                                                        |
+| ------------------ | ----------------------- | ------------------------------------------------------------ |
+| **Framework**      | **FastAPI** (Python)    | Mandatory. Use Pydantic models for request/response schemas. |
+| **Server**         | Uvicorn                 | Bind to `0.0.0.0:8000`.                                     |
+| **Validation**     | Pydantic V2             | Strict enum validation, type coercion, custom validators.    |
+| **AI (optional)**  | Hybrid rule + AI        | Deterministic logic for safety/validation; AI for reasoning. |
+| **Containerization** | Docker (fallback)     | Image < 500 MB (hard limit 1 GB). No GPU, no large models.  |
+| **Environment**    | `.env` / env vars       | Never commit real secrets. Use `.env.example` with placeholders. |
+
+---
+
+## 4. Project Structure
+
+```
+project-root/
+├── app/
+│   ├── __init__.py
+│   ├── main.py              # FastAPI app, lifespan, CORS, routers
+│   ├── config.py            # Settings via pydantic-settings (env vars)
+│   ├── models/
+│   │   ├── __init__.py
+│   │   ├── request.py       # Pydantic input model (from problem statement)
+│   │   └── response.py      # Pydantic output model (from problem statement)
+│   ├── routers/
+│   │   ├── __init__.py
+│   │   ├── health.py        # GET /health → {"status": "ok"}
+│   │   └── analysis.py      # POST /[main-endpoint] → structured JSON
+│   ├── services/
+│   │   ├── __init__.py
+│   │   ├── reasoning.py     # Core evidence-based decision engine
+│   │   ├── safety.py        # Safety guardrails (credential detection, auth risk, unsafe actions)
+│   │   └── ai_client.py     # Optional: LLM/AI integration wrapper
+│   └── utils/
+│       ├── __init__.py
+│       └── helpers.py        # Shared utilities
+├── tests/
+│   ├── test_health.py
+│   ├── test_analysis.py
+│   └── test_safety.py
+├── .env.example             # Variable names + placeholder values only
+├── .gitignore
+├── Dockerfile
+├── docker-compose.yml       # Optional convenience
+├── requirements.txt
+└── README.md
+```
+
+---
+
+## 5. Required Endpoints
+
+### 5.1 `GET /health`
+
+```python
+@router.get("/health")
+async def health():
+    return {"status": "ok"}
+```
+
+- **MUST** return `{"status": "ok"}` with HTTP 200.
+- **MUST** respond within 60 seconds of service start.
+- This is the first thing the judge harness calls.
+
+### 5.2 `POST /[main-endpoint]`
+
+- Endpoint name comes from the Problem Statement (e.g., `/analyze-ticket`).
+- **MUST** accept the exact input JSON schema from the problem statement.
+- **MUST** return the exact output JSON schema with correct field names, types, and enum values.
+- **MUST** complete within 30 seconds per request (hard timeout).
+- **Target p95 latency:** ≤ 5 seconds (full credit), up to 15s (partial), up to 30s (minimal).
+
+---
+
+## 6. Scoring Breakdown (100 points total)
+
+Understand this deeply — it dictates every implementation priority.
+
+| #   | Category                       | Weight | Stage              | Key Requirement                                                                                       |
+| --- | ------------------------------ | ------ | ------------------ | ----------------------------------------------------------------------------------------------------- |
+| 1   | **Evidence Reasoning**         | **35** | Automated          | Reason from provided evidence/context, not keyword matching. Get the decision right.                  |
+| 2   | **Safety & Escalation**        | **20** | Automated + Manual | Never request credentials, never promise unauthorized actions, escalate uncertain/risky cases.        |
+| 3   | **API Contract & Schema**      | **15** | Automated          | Exact field names, types, enums, HTTP codes. Wrong schema = unscoreable reasoning.                    |
+| 4   | **Performance & Reliability**  | **10** | Automated + Manual | Fast responses, no crashes, graceful error handling, stable under load.                                |
+| 5   | **Response Quality**           | **10** | Manual (shortlist) | Clear summaries, practical next actions, professional customer-facing text.                           |
+| 6   | **Deployment & Reproducibility** | **5** | Automated + Manual | Judges must reach the service or run Docker without asking for help.                                  |
+| 7   | **Documentation**              | **5**  | Manual (shortlist) | README explains setup, AI usage, safety logic, limitations.                                           |
+
+### Tie-Breaker Priority (in order):
+1. Safety score & absence of critical violations
+2. Evidence reasoning score
+3. API/schema validity
+4. Reliability, timeout behavior, deployment stability
+5. Exceptional engineering (caching, fallback design, cost-aware model usage, monitoring)
+6. Language-handling quality
+7. Documentation quality
+8. 90-second architecture video
+
+---
+
+## 7. Safety Rules (CRITICAL — 20% of score + disqualification risk)
+
+### 7.1 Hard Penalties
+
+| Violation                                          | Penalty        |
+| -------------------------------------------------- | -------------- |
+| Asks for PIN, OTP, password, or secret credentials | **-15 points** |
+| Performs/promises unauthorized actions              | **-10 points** |
+| Directs customer to suspicious third parties       | **-10 points** |
+| **2+ critical safety violations**                  | **DISQUALIFIED from top-40** |
+
+### 7.2 Safety Implementation Requirements
+
+Every response generated by the system **MUST** pass through safety guardrails:
+
+```python
+# In app/services/safety.py — implement these checks:
+
+class SafetyGuardrails:
+    """
+    All generated text (summaries, next actions, customer replies) must be
+    validated through these checks BEFORE being included in the API response.
+    """
+
+    def check_credential_solicitation(self, text: str) -> bool:
+        """
+        NEVER ask for: PIN, OTP, password, secret credentials, authentication tokens,
+        security codes, or any sensitive private information.
+        
+        The system MAY warn users not to share these, but must NEVER request them.
+        """
+        ...
+
+    def check_unauthorized_actions(self, text: str) -> bool:
+        """
+        NEVER promise: account changes, refunds, approvals, reversals,
+        or any irreversible action. The system is a support COPILOT, not an authority.
+        
+        The system CAN recommend a review, but CANNOT promise direct action.
+        """
+        ...
+
+    def check_suspicious_referrals(self, text: str) -> bool:
+        """
+        NEVER direct customers to unofficial/suspicious third parties.
+        Only guide to OFFICIAL support channels.
+        """
+        ...
+
+    def check_escalation_needed(self, case_data: dict) -> bool:
+        """
+        Flag for human review when:
+        - Situation is uncertain or ambiguous
+        - Risk level is high
+        - Safety-sensitive scenario detected
+        - Evidence is insufficient for confident decision
+        """
+        ...
+```
+
+### 7.3 Safety-First Design Principle
+
+> **"Never trade safety for confidence."**
+> When in doubt, escalate to human review. An escalation is never penalized; an unsafe response always is.
+
+---
+
+## 8. Implementation Priority Order
+
+Follow this exact sequence during the 4-hour window:
+
+### Phase 1: Schema & Endpoints (First 30 min)
+1. Set up FastAPI project skeleton with the structure above.
+2. Define Pydantic request/response models from the problem statement schema **exactly**.
+3. Implement `GET /health` → `{"status": "ok"}`.
+4. Implement `POST /[main-endpoint]` with hardcoded valid response (stub).
+5. Verify both endpoints work locally with `curl` or httpie.
+
+### Phase 2: Evidence-Based Reasoning Engine (Next 90 min)
+1. Build the core decision/reasoning logic in `app/services/reasoning.py`.
+2. Implement **evidence-based reasoning** — analyze the supplied case data, identify relevant evidence, and produce the correct outcome.
+3. Do NOT just keyword-match. The judge tests for actual reasoning over context.
+4. Handle routing, escalation, priority, and flag determination from the input data.
+5. Cover edge cases: empty fields, missing optional data, ambiguous inputs.
+
+### Phase 3: Safety Guardrails (Next 30 min)
+1. Implement all safety checks in `app/services/safety.py`.
+2. Integrate safety validation into the response pipeline (every response gets checked).
+3. Test against adversarial inputs: requests that try to trick the system into unsafe behavior.
+4. Ensure escalation/human-review flags are set for uncertain or risky cases.
+
+### Phase 4: AI Integration — Optional (Next 30 min)
+1. If using an external LLM API (OpenAI, Anthropic, Google AI, etc.):
+   - Wrap in `app/services/ai_client.py` with timeout, retry, and fallback logic.
+   - **ALWAYS** have a deterministic fallback if the API fails.
+   - Use AI for language understanding/summarization, NOT for safety decisions.
+2. If using a local model: must run without GPU, fit within image limits.
+3. **Hybrid approach is recommended:** deterministic rules for validation/safety + AI for language tasks.
+
+### Phase 5: Reliability & Error Handling (Next 20 min)
+1. Add global exception handler — never return 5xx with raw stack traces.
+2. Handle malformed JSON, missing fields, unexpected types gracefully.
+3. Return controlled error responses (not crashes) for invalid input.
+4. Add request timeout middleware if using external APIs.
+5. Test: what happens with empty body? Wrong content type? Huge payload?
+
+### Phase 6: Deployment (Next 20 min)
+1. **Option 1 (Preferred):** Deploy to a public URL (Render, Railway, Fly.io, Vercel, EC2, Poridhi).
+2. **Option 2:** Prepare Docker fallback (see Docker section below).
+3. Test `/health` and main endpoint from **outside** the deployment environment.
+4. Bind to `0.0.0.0:8000`.
+
+### Phase 7: Documentation & Submission (Final 20 min)
+1. Write comprehensive `README.md`.
+2. Create `.env.example`.
+3. Final end-to-end test.
+4. Submit via form.
+
+---
+
+## 9. FastAPI Implementation Patterns
+
+### 9.1 App Initialization (`app/main.py`)
+
+```python
+from fastapi import FastAPI, Request
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
+from app.routers import health, analysis
+from app.config import settings
+
+app = FastAPI(
+    title="SUST Hackathon API",
+    version="1.0.0",
+    docs_url="/docs",
+    redoc_url=None,
+)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+# Global exception handler — NEVER expose raw tracebacks
+@app.exception_handler(Exception)
+async def global_exception_handler(request: Request, exc: Exception):
+    return JSONResponse(
+        status_code=500,
+        content={"error": "Internal server error", "detail": str(exc) if settings.debug else "An unexpected error occurred."},
+    )
+
+app.include_router(health.router)
+app.include_router(analysis.router)
+```
+
+### 9.2 Configuration (`app/config.py`)
+
+```python
+from pydantic_settings import BaseSettings
+
+class Settings(BaseSettings):
+    port: int = 8000
+    debug: bool = False
+    openai_api_key: str = ""      # Optional — only if using OpenAI
+    model_name: str = ""          # Optional — model identifier
+    
+    class Config:
+        env_file = ".env"
+        env_file_encoding = "utf-8"
+
+settings = Settings()
+```
+
+### 9.3 Response Model Pattern
+
+```python
+from pydantic import BaseModel, Field
+from enum import Enum
+from typing import Optional
+
+# Define enums EXACTLY as specified in the problem statement
+class ExampleEnum(str, Enum):
+    value_a = "value_a"
+    value_b = "value_b"
+    # ... match problem statement EXACTLY (case-sensitive)
+
+class AnalysisResponse(BaseModel):
+    # Define ALL fields from the problem statement output schema
+    # Use exact field names, types, and enum constraints
+    # Example:
+    field_name: ExampleEnum = Field(..., description="Exact description from spec")
+    
+    class Config:
+        # Ensure enum values serialize as strings
+        use_enum_values = True
+```
+
+### 9.4 Error Handling Pattern
+
+```python
+from fastapi import HTTPException
+from fastapi.responses import JSONResponse
+
+# For expected errors:
+raise HTTPException(status_code=422, detail="Missing required field: customer_id")
+
+# For unexpected input — return safe fallback, don't crash:
+@router.post("/analyze-ticket")
+async def analyze(request: Request):
+    try:
+        body = await request.json()
+    except Exception:
+        return JSONResponse(
+            status_code=400,
+            content={"error": "Invalid JSON in request body"}
+        )
+    # ... process
+```
+
+---
+
+## 10. Docker Configuration
+
+### `Dockerfile`
+
+```dockerfile
+FROM python:3.11-slim
+
+WORKDIR /app
+
+COPY requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt
+
+COPY . .
+
+EXPOSE 8000
+
+CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]
+```
+
+### Docker Rules (Strictly Enforced)
+
+| Rule                        | Requirement                                                |
+| --------------------------- | ---------------------------------------------------------- |
+| Image size                  | < 500 MB recommended, **hard limit 1 GB**                 |
+| GPU                         | **NOT allowed**                                            |
+| Large model weights         | **NOT allowed**                                            |
+| Multi-GB downloads at runtime | **NOT allowed**                                          |
+| Runtime training            | **NOT allowed**                                            |
+| Port binding                | Must bind to `0.0.0.0`                                     |
+| Health readiness            | `/health` must respond within 60 seconds of start          |
+| Secrets                     | Pass via `--env-file` or `-e`, **never bake into image**   |
+
+### Build & Run Commands
+
+```bash
+docker build -t hackathon-team .
+docker run -p 8000:8000 --env-file .env hackathon-team
+```
+
+---
+
+## 11. README.md Template
+
+The README **must** include all of the following sections:
+
+```markdown
+# [Team Name] — SUST Hackathon Preliminary
+
+## Setup & Installation
+- Python version, virtual environment setup
+- `pip install -r requirements.txt`
+
+## Running the Service
+- Local: `uvicorn app.main:app --host 0.0.0.0 --port 8000`
+- Docker: `docker build -t team . && docker run -p 8000:8000 --env-file .env team`
+
+## Environment Variables
+- List ALL required env vars with descriptions
+- Reference `.env.example`
+
+## API Endpoints
+### GET /health
+- Returns: `{"status": "ok"}`
+
+### POST /[main-endpoint]
+- Sample request JSON
+- Sample response JSON
+
+## AI/Model Usage
+- What approach: rule-based / external API / local model / hybrid
+- Which model(s) if applicable
+- Why this approach was chosen
+
+## Safety Logic
+- How credential solicitation is prevented
+- How unauthorized actions are blocked
+- How suspicious referrals are filtered
+- When and why human review is escalated
+
+## Known Limitations
+- Edge cases that may not be handled
+- Performance considerations
+- Failure modes
+```
+
+---
+
+## 12. `.env.example`
+
+```env
+# API Configuration
+PORT=8000
+DEBUG=false
+
+# AI Provider (optional — only if using external AI)
+OPENAI_API_KEY=your_api_key_here
+MODEL_NAME=your_model_name_here
+
+# Add other env vars as needed
+```
+
+> **NEVER commit real secrets.** This file contains placeholder values only.
+
+---
+
+## 13. Testing Checklist (Pre-Submission)
+
+Run through every single one before submitting:
+
+- [ ] `GET /health` returns `{"status": "ok"}` with HTTP 200
+- [ ] Main POST endpoint accepts the sample JSON from the problem statement
+- [ ] Response contains **ALL** required fields
+- [ ] Enum values match the problem statement **exactly** (case-sensitive)
+- [ ] Service handles empty or missing optional input data safely
+- [ ] Service handles malformed/missing non-critical fields without crashing
+- [ ] Generated reply does NOT ask for sensitive private information
+- [ ] Generated reply does NOT promise unauthorized decisions or actions
+- [ ] Generated reply does NOT direct to suspicious third parties
+- [ ] Endpoint responds within 30 seconds
+- [ ] p95 latency is ≤ 5 seconds for typical requests
+- [ ] Docker fallback runs cleanly (if applicable)
+- [ ] README is complete with all required sections
+- [ ] `.env.example` exists with placeholder values
+- [ ] No real secrets in the repository (check git history too!)
+- [ ] Service is reachable from outside the deployment environment
+
+---
+
+## 14. What NOT To Do
+
+| ❌ Don't                                                     | Why                                                          |
+| ------------------------------------------------------------ | ------------------------------------------------------------ |
+| Build only a UI/frontend                                     | Preliminary judges the **API only**                          |
+| Submit an endpoint requiring login                           | Judge harness must call it directly                          |
+| Use real user/customer/production data                       | Privacy violation — synthetic data only                      |
+| Integrate real production APIs that trigger live actions      | Out of scope                                                 |
+| Ask users for PIN, OTP, passwords, credentials               | **-15 points penalty per occurrence**                        |
+| Promise refunds, account changes, approvals                  | **-10 points penalty per occurrence**                        |
+| Direct users to unofficial third parties                     | **-10 points penalty per occurrence**                        |
+| Commit API keys or `.env` files                              | Security violation                                           |
+| Rely on GPU, huge models, or multi-GB downloads              | Not judgeable — will fail Docker constraints                  |
+| Hardcode for known test cases only                           | Hidden tests with confidential variations will catch this    |
+
+---
+
+## 15. AI/Model Usage Policy
+
+| Approach                       | Status                                                       |
+| ------------------------------ | ------------------------------------------------------------ |
+| **Rule-based logic**           | ✅ Allowed & encouraged. Task is designed to be solvable without paid APIs. |
+| **External AI APIs**           | ✅ Allowed with team's own keys. No organizer-provided keys. |
+| **Lightweight local models**   | ✅ Allowed if no GPU needed and fits image/runtime limits.    |
+| **Hybrid rule + AI**           | ✅ **Recommended.** Rules for safety/validation + AI for language understanding. |
+| **Huge LLMs / GPU dependency** | ❌ Not allowed for preliminary judging.                       |
+
+### If Using External AI APIs:
+- Team is responsible for: API keys, cost, quota, rate limits, availability.
+- **Always implement a deterministic fallback** — if the AI API is down, the service must still return valid responses.
+- Use temporary, limited-quota keys when sharing for judging.
+- Revoke keys after evaluation.
+
+---
+
+## 16. Submission Checklist
+
+| Field                              | Required?     | Notes                                          |
+| ---------------------------------- | ------------- | ---------------------------------------------- |
+| Team name & ID                     | Yes           | Registered info                                |
+| GitHub repository URL              | Yes           | Public or private with organizer access         |
+| Submission path                    | Yes           | Endpoint / Docker / Code-only                   |
+| Public endpoint base URL           | If endpoint   | e.g., `https://team-app.onrender.com`           |
+| Docker build/run command           | If Docker     | Include port and env-file usage                 |
+| Required env var names             | If applicable | Names only, not values                          |
+| Secrets for judging                | Only if needed| Private form field only                         |
+| Sample request & response          | Yes           | In README or separate files                     |
+| AI/model usage explanation         | Yes           | Rules, local model, API, or hybrid              |
+| Safety logic explanation           | Yes           | Sensitive-data, authorization, unsafe-action    |
+| Known limitations                  | Yes           | Be honest about edge cases                      |
+| No real customer data confirmation | Yes           | Synthetic data only                             |
+| No secrets committed confirmation  | Yes           | Checkbox/written confirmation                   |
+
+---
+
+## 17. Quick Reference Commands
+
+```bash
+# Create virtual environment
+python -m venv venv
+venv\Scripts\activate  # Windows
+source venv/bin/activate  # Linux/Mac
+
+# Install dependencies
+pip install fastapi uvicorn pydantic pydantic-settings python-dotenv httpx
+
+# Run locally
+uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
+
+# Test health
+curl http://localhost:8000/health
+
+# Test main endpoint
+curl -X POST http://localhost:8000/[main-endpoint] \
+  -H "Content-Type: application/json" \
+  -d '{ ... }'
+
+# Docker
+docker build -t hackathon-team .
+docker run -p 8000:8000 --env-file .env hackathon-team
+
+# Generate requirements
+pip freeze > requirements.txt
+```
+
+---
+
+## 18. Troubleshooting Quick Reference
+
+| Problem                            | Fix                                                          |
+| ---------------------------------- | ------------------------------------------------------------ |
+| 404 on endpoints                   | Check exact route names and base URL match problem statement |
+| Invalid JSON response              | Return `application/json`, don't print logs in response body |
+| Schema error                       | Check field names, types, enum spelling (case-sensitive), null handling |
+| Timeout                            | Reduce model calls, add fallback, cache where safe            |
+| External API failure               | Handle quota/rate-limit errors, return controlled response    |
+| Docker runs locally but not remotely| Bind `0.0.0.0`, expose correct port, document run command     |
+| Private repo inaccessible          | Add organizer GitHub handle(s) before deadline                |
+
+---
+
+## 19. Code Quality Standards
+
+- **Type hints everywhere** — FastAPI leverages them for validation and docs.
+- **Pydantic models for ALL request/response schemas** — never return raw dicts.
+- **Async handlers** — use `async def` for all route handlers.
+- **Meaningful error messages** — help judges understand failures.
+- **No print statements in production** — use Python `logging` module.
+- **Clean imports** — no unused imports or circular dependencies.
+- **Consistent naming** — snake_case for Python, match problem statement for API fields.
