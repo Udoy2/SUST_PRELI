@@ -1,16 +1,12 @@
 name: Deploy FastAPI to VPS
 
 on:
-  pull_request:
-    types:
-      - closed
+  push:
     branches:
-      - main
+      - main 
 
 jobs:
   deploy:
-    if: github.event.pull_request.merged == true
-    
     runs-on: ubuntu-latest
     environment: production 
 
@@ -27,10 +23,11 @@ jobs:
           REMOTE_HOST: ${{ secrets.VPS_HOST }}
           REMOTE_USER: ${{ secrets.VPS_USER }}
           TARGET: "/home/${{ secrets.VPS_USER }}/sust_preli"
+          # This ensures your repo's empty template .env doesn't overwrite the real one on the VPS
           EXCLUDE: "/.git/, /venv/, /__pycache__/, /.github/, /.env"
 
       - name: Create .env and Run Docker Compose on VPS
-        uses: appleboy/ssh-action@master
+        uses: appleboy/ssh-action@v1
         with:
           host: ${{ secrets.VPS_HOST }}
           username: ${{ secrets.VPS_USER }}
@@ -39,12 +36,24 @@ jobs:
             cd /home/${{ secrets.VPS_USER }}/sust_preli
             
             # 1. Safely write the GitHub Secret to a .env file
-            cat << 'EOF' > .env
-${{ secrets.PROD_ENV_FILE }}
-EOF
+            # Using a unique delimiter to prevent accidental early termination
+            cat << '___ENV_CONTENT___' > .env
+            ${{ secrets.PROD_ENV_FILE }}
+            ___ENV_CONTENT___
+            
+            # Fix potential Windows (CRLF) line endings if the secret was created on Windows
+            sed -i 's/\r$//' .env
+            
+            # Secure the file permissions
             chmod 600 .env
             
-            docker compose down
-            docker compose up -d --build
+            # 2. Rebuild and restart the containers
+            # '|| true' ensures this doesn't fail on the very first deployment
+            docker compose down || true
+            docker compose up -d --build --remove-orphans
+            
+            docker compose ps
+            
+            docker compose logs --tail=50
             
             docker image prune -f
