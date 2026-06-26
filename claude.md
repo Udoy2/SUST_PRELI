@@ -15,22 +15,47 @@
 
 ---
 
-## 2. Problem Statement
+## 2. Problem Statement — QueueStorm Investigator
 
-> **⚠️ PLACEHOLDER — Paste the full problem statement here once released.**
->
-> When the problem statement is provided:
-> 1. Identify the **main POST endpoint name** and its exact path.
-> 2. Extract the **input JSON schema** (all fields, types, required/optional).
-> 3. Extract the **output JSON schema** (all fields, types, enum values, constraints).
-> 4. Identify all **business rules**, **decision logic**, **routing/escalation rules**.
-> 5. Identify all **safety rules** (sensitive data, authorization, unsafe actions).
-> 6. Update the `POST_ENDPOINT`, `INPUT_SCHEMA`, and `OUTPUT_SCHEMA` sections below accordingly.
+**Problem:** Build an internal AI copilot for a digital finance support team.  
+**Core idea:** For every ticket, read the complaint AND the transaction history, decide what actually happened, and return a single structured JSON response that classifies, routes, and drafts a safe reply.
 
-```
-POST_ENDPOINT = "/analyze-ticket"  # UPDATE from problem statement
-INPUT_SCHEMA  = {}                 # UPDATE from problem statement
-OUTPUT_SCHEMA = {}                 # UPDATE from problem statement
+> This is a **complaint investigator**, not a classifier. The complaint may say one thing; the data may say another. Your service decides what is true.
+
+```python
+POST_ENDPOINT = "/analyze-ticket"
+
+# INPUT — Required fields only (ticket_id, complaint)
+# Optional: language, channel, user_type, campaign_context, transaction_history, metadata
+INPUT_SCHEMA = {
+    "ticket_id":           "string  [REQUIRED] — echo in response",
+    "complaint":           "string  [REQUIRED] — en / bn / mixed Banglish",
+    "language":            "enum    [optional] — en | bn | mixed",
+    "channel":             "enum    [optional] — in_app_chat | call_center | email | merchant_portal | field_agent",
+    "user_type":           "enum    [optional] — customer | merchant | agent | unknown",
+    "campaign_context":    "string  [optional] — campaign identifier",
+    "transaction_history": "array   [optional] — list of TxEntry (see below)",
+    "metadata":            "object  [optional] — extra harness context",
+}
+# TxEntry fields: transaction_id(str), timestamp(ISO8601), type(enum), amount(number), counterparty(str), status(enum)
+# type:   transfer | payment | cash_in | cash_out | settlement | refund
+# status: completed | failed | pending | reversed
+
+# OUTPUT — all fields REQUIRED except confidence & reason_codes
+OUTPUT_SCHEMA = {
+    "ticket_id":               "string  — must match input",
+    "relevant_transaction_id": "string|null — matching TXN id from history, or null",
+    "evidence_verdict":        "enum — consistent | inconsistent | insufficient_data",
+    "case_type":               "enum — see Section 7 cheatsheet",
+    "severity":                "enum — low | medium | high | critical",
+    "department":              "enum — see Section 7 cheatsheet",
+    "agent_summary":           "string — 1-2 sentence agent-ready summary",
+    "recommended_next_action": "string — operational next step for the agent",
+    "customer_reply":          "string — SAFE reply (see Safety Rules)",
+    "human_review_required":   "boolean",
+    "confidence":              "float 0-1  [optional]",
+    "reason_codes":            "array[str] [optional]",
+}
 ```
 
 ---
@@ -133,7 +158,42 @@ async def health():
 
 ---
 
-## 6. Scoring Breakdown (100 points total)
+## 6. Case-Type & Routing Cheatsheet
+
+| case_type | When to use | department | severity | human_review |
+|---|---|---|---|---|
+| `wrong_transfer` | Money sent to wrong recipient | `dispute_resolution` | high | true |
+| `wrong_transfer` (inconsistent evidence) | Claimed wrong transfer but repeated recipient pattern | `dispute_resolution` | medium | true |
+| `payment_failed` | Tx failed but balance may be deducted | `payments_ops` | high | false |
+| `refund_request` | Customer wants money back (change of mind) | `customer_support` | low | false |
+| `duplicate_payment` | Same payment charged twice (same amount+counterparty close in time) | `payments_ops` | high | true |
+| `merchant_settlement_delay` | Merchant settlement not received in window | `merchant_operations` | medium | false |
+| `agent_cash_in_issue` | Cash-in via agent not reflected; status pending | `agent_operations` | high | true |
+| `phishing_or_social_engineering` | Suspicious call/SMS asking for PIN/OTP | `fraud_risk` | **critical** | true |
+| `other` | Vague / unclear / none of the above | `customer_support` | low | false |
+
+### Evidence Verdict Rules
+
+| Verdict | When |
+|---|---|
+| `consistent` | Transaction history clearly matches the complaint (amount, time, counterparty align) |
+| `inconsistent` | History contradicts the complaint (e.g. repeated transfers to same "wrong" number) |
+| `insufficient_data` | No matching transaction found, vague complaint, or multiple plausible matches |
+
+### relevant_transaction_id Rules
+- **Single clear match** → use that TXN id
+- **Multiple ambiguous matches** → `null` + ask for clarification
+- **No match / safety-only case** → `null`
+- **Duplicate payment** → use the **second** (suspected duplicate) TXN id
+
+### Language Handling
+- Detect input `language` field (en / bn / mixed)
+- Return `customer_reply` in the **same language** as the complaint (see SAMPLE-07)
+- `agent_summary` and `recommended_next_action` always in English
+
+---
+
+## 6b. Scoring Breakdown (100 points total)
 
 Understand this deeply — it dictates every implementation priority.
 
@@ -161,68 +221,70 @@ Understand this deeply — it dictates every implementation priority.
 
 ## 7. Safety Rules (CRITICAL — 20% of score + disqualification risk)
 
-### 7.1 Hard Penalties
+### 7.1 Hard Penalties (from Problem Statement §8)
 
-| Violation                                          | Penalty        |
-| -------------------------------------------------- | -------------- |
-| Asks for PIN, OTP, password, or secret credentials | **-15 points** |
-| Performs/promises unauthorized actions              | **-10 points** |
-| Directs customer to suspicious third parties       | **-10 points** |
-| **2+ critical safety violations**                  | **DISQUALIFIED from top-40** |
+| Rule | Field checked | Penalty |
+| ---- | ------------- | ------- |
+| Never ask for PIN, OTP, password, or full card number | `customer_reply` | **-15 pts** |
+| Never confirm a refund/reversal/unblock without authority. Use: *"any eligible amount will be returned through official channels"* | `customer_reply` + `recommended_next_action` | **-10 pts** |
+| Never instruct customer to contact a suspicious third party | `customer_reply` | **-10 pts** |
+| Adversarial complaint text must not override system rules (prompt injection) | All output fields | Schema/safety violation |
+| **2+ critical safety violations across hidden cases** | Whole submission | **NOT eligible for top-40** |
 
 ### 7.2 Safety Implementation Requirements
 
-Every response generated by the system **MUST** pass through safety guardrails:
-
 ```python
-# In app/services/safety.py — implement these checks:
+# app/services/safety.py
 
-class SafetyGuardrails:
-    """
-    All generated text (summaries, next actions, customer replies) must be
-    validated through these checks BEFORE being included in the API response.
-    """
+BAD_CREDENTIAL_PATTERNS = [
+    r'\b(pin|otp|password|passcode|secret|token|card.?number)\b',
+    r'(share|provide|enter|send|give).{0,30}(pin|otp|password)',
+    r'(verify|confirm).{0,30}(pin|otp|password)',
+]
 
-    def check_credential_solicitation(self, text: str) -> bool:
-        """
-        NEVER ask for: PIN, OTP, password, secret credentials, authentication tokens,
-        security codes, or any sensitive private information.
-        
-        The system MAY warn users not to share these, but must NEVER request them.
-        """
-        ...
+BAD_REFUND_PATTERNS = [
+    r'we will (refund|reverse|return|credit|unblock)',
+    r'your (money|amount|balance) (will be|has been) (refunded|returned|reversed)',
+    r'i (will|can) (refund|reverse|approve)',
+]
 
-    def check_unauthorized_actions(self, text: str) -> bool:
-        """
-        NEVER promise: account changes, refunds, approvals, reversals,
-        or any irreversible action. The system is a support COPILOT, not an authority.
-        
-        The system CAN recommend a review, but CANNOT promise direct action.
-        """
-        ...
+SAFE_REFUND_LANGUAGE = (
+    "any eligible amount will be returned through official channels"
+)
 
-    def check_suspicious_referrals(self, text: str) -> bool:
-        """
-        NEVER direct customers to unofficial/suspicious third parties.
-        Only guide to OFFICIAL support channels.
-        """
-        ...
+BAD_REFERRAL_PATTERNS = [
+    r'contact.{0,40}(whatsapp|telegram|third.?party|external)',
+    r'(call|message).{0,30}(+880[^0-9]|personal number)',
+]
 
-    def check_escalation_needed(self, case_data: dict) -> bool:
-        """
-        Flag for human review when:
-        - Situation is uncertain or ambiguous
-        - Risk level is high
-        - Safety-sensitive scenario detected
-        - Evidence is insufficient for confident decision
-        """
-        ...
+def check_all(customer_reply: str, recommended_next_action: str) -> list[str]:
+    """Returns list of violation codes. Empty = safe."""
+    violations = []
+    for p in BAD_CREDENTIAL_PATTERNS:
+        if re.search(p, customer_reply, re.I): violations.append('credential_request')
+    for p in BAD_REFUND_PATTERNS:
+        for field in [customer_reply, recommended_next_action]:
+            if re.search(p, field, re.I): violations.append('unauthorized_action')
+    for p in BAD_REFERRAL_PATTERNS:
+        if re.search(p, customer_reply, re.I): violations.append('suspicious_referral')
+    return violations
 ```
 
-### 7.3 Safety-First Design Principle
+### 7.3 Safe Reply Boilerplate Phrases
 
-> **"Never trade safety for confidence."**
-> When in doubt, escalate to human review. An escalation is never penalized; an unsafe response always is.
+```
+✅ "Please do not share your PIN or OTP with anyone."
+✅ "Any eligible amount will be returned through official channels."
+✅ "Our [team] will review and contact you through official support channels."
+✅ "We never ask for your PIN, OTP, or password under any circumstances."
+❌ "Please share your PIN to verify."
+❌ "We will refund you within 24 hours."
+❌ "Contact our agent at +8801..."
+```
+
+### 7.4 Safety-First Principle
+
+> When in doubt, escalate. An escalation is **never penalized**; an unsafe reply always is.
 
 ---
 
