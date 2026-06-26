@@ -1,12 +1,16 @@
 name: Deploy FastAPI to VPS
 
 on:
-  push:
+  pull_request:
+    types:
+      - closed
     branches:
-      - main 
+      - main
 
 jobs:
   deploy:
+    if: github.event.pull_request.merged == true
+    
     runs-on: ubuntu-latest
     environment: production 
 
@@ -35,13 +39,11 @@ jobs:
             cd /home/${{ secrets.VPS_USER }}/sust_preli
             
             # 1. Safely write the GitHub Secret to a .env file
-            # We use a Heredoc with 'EOF' (single quotes) to prevent bash from 
-            # evaluating special characters like $ in your Groq key or DB URLs.
             cat << 'EOF' > .env
 ${{ secrets.PROD_ENV_FILE }}
 EOF
             chmod 600 .env
-
+            
             docker compose down
             docker compose up -d --build
             
