@@ -1,0 +1,13 @@
+services:
+  fastapi_app:
+    build: .
+    container_name: fastapi_app
+    ports:
+      - "8000:8000"
+    networks:
+      - amardokan_net
+    restart: unless-stopped
+
+networks:
+  amardokan_net:
+    name: amardokan_server_amardokan_net
