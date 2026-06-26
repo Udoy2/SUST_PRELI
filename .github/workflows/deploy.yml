@@ -50,7 +50,10 @@ jobs:
             # 2. Rebuild and restart the containers
             # '|| true' ensures this doesn't fail on the very first deployment
             docker compose down || true
-            docker compose up -d --build
+            docker compose up -d --build --remove-orphans
             
-            # 3. Clean up unused images to save disk space
+            docker compose ps
+            
+            docker compose logs --tail=50
+            
             docker image prune -f
