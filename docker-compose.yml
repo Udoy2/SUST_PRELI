@@ -1,13 +1,9 @@
 services:
-  fastapi_app:
+  api:
     build: .
     container_name: sust_preli
     ports:
-      - "8800:8000"
-    networks:
-      - amardokan_net
+      - "8000:8000"
+    env_file:
+      - .env
     restart: unless-stopped
-
-networks:
-  amardokan_net:
-    name: amardokan_server_amardokan_net
