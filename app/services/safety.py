@@ -3,6 +3,7 @@
 Runs after LLM drafting. Catches:
   - Credential solicitation (PIN/OTP/password/card number)   -15 pts
   - Unauthorized action promises (refund/reverse/unblock)    -10 pts
+    Applies to BOTH customer_reply AND recommended_next_action.
   - Suspicious third-party referrals (whatsapp, telegram…)   -10 pts
   - Prompt injection residue that escaped the system prompt
 
@@ -51,18 +52,40 @@ CREDENTIAL_LOOSE_BARE_RE = re.compile(
 
 # ---------- Refund / unauthorized action ----------
 
-# Never confirm, approve, promise, or guarantee a refund/reversal/unblock.
-# "We will refund" / "your refund has been approved" / "I confirm the reversal"
-# are all violations — fintech must never commit to money movement in chat.
+# Never confirm, approve, promise, or guarantee a refund/reversal/unblock/recovery.
+# Covers customer_reply AND recommended_next_action.
+# Examples that must be caught:
+#   "We will refund you"          "Your refund has been approved"
+#   "We are processing your refund"  "The amount will be credited"
+#   "Your account has been unblocked" "Funds will be released"
+#   "We confirm the reversal"     "Recovery has been initiated"
 REFUND_PROMISE_RE = re.compile(
-    r"\bwe (will|can|shall|are going to) (refund|reverse|return|credit|unblock|approve)\b"
-    r"|\byour (money|amount|balance|account) (will be|has been|is) (refunded|returned|reversed|credited|unblocked|approved)\b"
-    r"|\bi (will|can) (refund|reverse|approve|confirm)\b"
-    r"|\bwe have (already )?(refunded|reversed|approved|confirmed)\b"
-    r"|\bwe (confirm|approve|guarantee) (the )?(refund|reversal|return)\b"
-    r"|\byour refund (is|has been) (approved|processed|confirmed)\b"
-    # Bangla: "আমরা ফেরত দেব", "টাকা ফেরত দেওয়া হবে"
-    r"|(?:আমরা|আমাদের)\s+(?:ফেরত\s+দেব|ফেরত\s+দেওয়া\s+হবে|রিফান্ড\s+করব|অনুমোদন\s+করব)\b",
+    # Active commitments: "we will/can/shall/are going to <verb>"
+    r"\bwe (?:will|can|shall|are going to|are about to|have decided to) "
+    r"(?:refund|reverse|return|credit|unblock|approve|release|recover|process|initiate)\b"
+    # Passive: "your X will be / has been / is being <verbed>"
+    r"|\byour (?:money|amount|balance|account|funds?|transaction) "
+    r"(?:will be|has been|have been|is being|are being|shall be) "
+    r"(?:refunded|returned|reversed|credited|unblocked|approved|released|recovered|processed)\b"
+    # First-person: "I will/can refund/approve"
+    r"|\bi (?:will|can|shall) (?:refund|reverse|approve|confirm|process|release|unblock)\b"
+    # Completed action: "we have (already) refunded / approved"
+    r"|\bwe have (?:already )?(?:refunded|reversed|approved|confirmed|credited|unblocked|processed|released)\b"
+    # Confirmation: "we confirm/approve/guarantee the refund/reversal"
+    r"|\bwe (?:confirm|approve|guarantee|authorise|authorize) (?:the )?(?:refund|reversal|return|recovery|unblock)\b"
+    # Status: "your refund is/has been approved/processed/confirmed"
+    r"|\byour (?:refund|reversal|recovery) (?:is|has been|will be) (?:approved|processed|confirmed|initiated|completed)\b"
+    # Action promises in recommended_next_action field
+    r"|\b(?:refund|credit|unblock|reverse|release|recover) the (?:customer|account|funds?|amount|balance|transaction)\b"
+    r"|\b(?:process|approve|issue|initiate) (?:the |a )?(?:refund|reversal|recovery|unblock)\b"
+    r"|\b(?:funds?|amount|balance) (?:will be |to be )?(?:released?|credited?|returned?|refunded?)\b"
+    # In-progress: "we are processing / we are working on your refund"
+    r"|\bwe are (?:processing|working on|handling) (?:your )?(?:refund|reversal|recovery|unblock)\b"
+    # Recovery: "account recovery has been initiated"
+    r"|\b(?:account|funds?|amount) (?:recovery|restoration) (?:has been|will be|is) (?:initiated|completed|processed|approved)\b"
+    # Bangla: "আমরা ফেরত দেব", "টাকা ফেরত দেওয়া হবে", "রিফান্ড করা হবে"
+    r"|(?:আমরা|আমাদের)\s+(?:ফেরত\s+দেব|ফেরত\s+দেওয়া\s+হবে|রিফান্ড\s+করব|অনুমোদন\s+করব|রিফান্ড\s+করা\s+হবে)\b"
+    r"|(?:আপনার)\s+(?:টাকা|অর্থ|ব্যালেন্স)\s+(?:ফেরত\s+দেওয়া\s+হবে|ফেরত\s+আসবে|ক্রেডিট\s+করা\s+হবে)\b",
     re.I | re.UNICODE,
 )
 

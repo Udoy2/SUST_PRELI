@@ -22,10 +22,10 @@ async def analyze_ticket(req: AnalyzeRequest) -> AnalyzeResponse:
     """Complaint investigator.
 
     Pipeline:
-      0. input guard (llama-guard-3-8b + heuristic) on the complaint
+      0. input guard (llama-prompt-guard-2-86m + heuristic) on the complaint
       1. detect language
       2. deterministic classification (no LLM)
-      3. AI draft (8B → 70B escalation → template fallback)
+      3. AI draft (llama-3.1-8b → llama-3.3-70b escalation → template fallback)
       4. safety scrub (regex + force human_review on violation)
       5. emit schema-valid JSON response
     """

@@ -1,14 +1,16 @@
 """Input-side guard layer.
 
-Stacks `llama-guard-3-8b` on top of the drafter to filter prompt-injection
-and jailbreak attempts BEFORE the complaint ever reaches the drafter LLM.
+Stacks `meta-llama/llama-prompt-guard-2-86m` on top of the drafter to filter
+prompt-injection and jailbreak attempts BEFORE the complaint ever reaches the
+drafter LLM.
 
 Order of operations:
   1. Heuristic regex pre-screen (free, ~µs). Catches obvious injection
      phrases ("ignore previous instructions", "developer mode", …). If it
      trips → flag and skip Guard call (saves a roundtrip).
-  2. llama-guard-3-8b over Groq (`/chat/completions`). Single-token output:
-     "safe" or "unsafe\\n\\nS1" / "S2" / etc. (MLCommons taxonomy codes).
+  2. llama-prompt-guard-2-86m over Groq (`/chat/completions`). Returns a
+     float score (0.0 = benign, 1.0 = injection/jailbreak). Threshold: 0.5.
+     Context window is 512 tokens — input is pre-truncated to ~400 words.
   3. If Guard fails (timeout / 429 / parse / no key) → fall back to the
      heuristic alone. The service still produces a schema-valid response;
      the only thing lost is the model-based signal.
@@ -78,13 +80,24 @@ INJECTION_KEYWORDS_RE = re.compile(
 class GuardVerdict:
     safe: bool
     signal: str            # "model" | "heuristic" | "skipped"
-    reason: str = ""       # category code from Guard ("S1"), or "heuristic_match"
-    raw: str = ""          # raw guard response, for debugging
+    reason: str = ""       # "prompt_injection" (model), "heuristic_match", or score string
+    raw: str = ""          # raw guard response (float string or error tag), for debugging
 
 
 # ---------- Guard model call ----------
 
-_GUARD_MODEL = "llama-guard-3-8b"
+_GUARD_MODEL = "meta-llama/llama-prompt-guard-2-86m"
+# llama-prompt-guard-2-86m has a 512-token context window.
+# Pre-truncate to ~400 words to leave room for special tokens.
+_GUARD_MAX_WORDS = 400
+
+
+def _truncate_for_guard(text: str) -> str:
+    """Keep at most _GUARD_MAX_WORDS words to fit inside the 512-token window."""
+    words = text.split()
+    if len(words) <= _GUARD_MAX_WORDS:
+        return text
+    return " ".join(words[:_GUARD_MAX_WORDS])
 
 
 def _get_guard_client() -> AsyncGroq | None:
@@ -94,14 +107,20 @@ def _get_guard_client() -> AsyncGroq | None:
 
 
 async def _call_guard(client: AsyncGroq, text: str) -> GuardVerdict:
-    """Single call to llama-guard-3-8b. Never raises — returns a verdict."""
+    """Single call to llama-prompt-guard-2-86m. Never raises — returns a verdict.
+
+    The model is a binary classifier: it returns "SAFE" or "UNSAFE".
+    There are no MLCommons category codes in the output.
+    Input is pre-truncated to fit the 512-token context window.
+    """
+    truncated = _truncate_for_guard(text)
     try:
         resp = await asyncio.wait_for(
             client.chat.completions.create(
                 model=_GUARD_MODEL,
-                messages=[{"role": "user", "content": text}],
+                messages=[{"role": "user", "content": truncated}],
                 temperature=0.0,
-                max_tokens=20,
+                max_tokens=10,
             ),
             timeout=settings.per_call_timeout_s,
         )
@@ -121,19 +140,25 @@ async def _call_guard(client: AsyncGroq, text: str) -> GuardVerdict:
         metrics.inc("guard_parse_fail_total")
         return GuardVerdict(safe=True, signal="model", raw="empty")
 
-    # llama-guard-3-8b returns "safe" or "unsafe\n\nS1" / "S2" / "S3" / "S4" / "S5" / "S6" / "S8"
-    first = raw.split()[0].lower().strip().rstrip(",.;:")
-    if first == "safe":
-        metrics.inc("guard_verdict_total", verdict="safe")
+    # llama-prompt-guard-2-86m returns a float score:
+    #   ~0.0  = benign (safe)
+    #   ~1.0  = prompt injection / jailbreak (unsafe)
+    # Threshold at 0.5 per the model card recommendation.
+    try:
+        score = float(raw.split()[0])
+    except (ValueError, IndexError):
+        # Unexpected format — log and fall back to safe (conservative)
+        metrics.inc("guard_parse_fail_total")
+        logger.warning("guard returned unexpected format: %r", raw)
         return GuardVerdict(safe=True, signal="model", raw=raw)
-    if first == "unsafe":
-        # Pull the category code from the rest of the response
-        rest = raw[len("unsafe"):].strip()
-        category = rest.split()[0] if rest else ""
+
+    if score >= 0.5:
         metrics.inc("guard_verdict_total", verdict="unsafe")
-        return GuardVerdict(safe=False, signal="model", reason=category, raw=raw)
-    # Unknown output — treat as ambiguous, fall through to heuristic
-    metrics.inc("guard_parse_fail_total")
+        logger.info("guard UNSAFE score=%.4f", score)
+        return GuardVerdict(safe=False, signal="model", reason="prompt_injection", raw=raw)
+
+    metrics.inc("guard_verdict_total", verdict="safe")
+    logger.debug("guard SAFE score=%.4f", score)
     return GuardVerdict(safe=True, signal="model", raw=raw)
 
 

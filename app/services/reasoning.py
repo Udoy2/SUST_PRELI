@@ -167,6 +167,20 @@ def _amount_in_complaint(amount: float, text: str) -> bool:
     return False
 
 
+def _find_explicit_tx_id(text: str, history: list[TxEntry]) -> TxEntry | None:
+    """Return the first TxEntry whose transaction_id appears literally in the complaint.
+
+    This is the highest-confidence signal possible: the customer has named the
+    exact transaction they are complaining about.  No fuzzy matching needed.
+    Word-boundary-aware so "TXN-12050" doesn't match inside "TXN-120500".
+    """
+    for tx in history:
+        pattern = re.compile(r"(?<![\w-])" + re.escape(tx.transaction_id) + r"(?![\w-])")
+        if pattern.search(text):
+            return tx
+    return None
+
+
 # ---------- Classifiers ----------
 
 def _classify_phishing(text: str) -> Decision | None:
@@ -493,9 +507,30 @@ def investigate(
             if injection_attempt:
                 d.human_review_required = True
                 d.reason_codes = list(d.reason_codes) + ["prompt_injection_attempt"]
+            # --- Explicit TX-ID override ---
+            # If the customer named a specific transaction_id from the history,
+            # that is the strongest evidence signal.  Promote it unconditionally.
+            explicit = _find_explicit_tx_id(text, history)
+            if explicit is not None:
+                d.relevant_transaction_id = explicit.transaction_id
+                # Upgrade evidence_verdict to consistent when the ID is confirmed
+                # in history (we know the transaction exists and matches the claim).
+                if d.evidence_verdict == EvidenceVerdict.insufficient_data:
+                    d.evidence_verdict = EvidenceVerdict.consistent
+                    if "explicit_tx_id_match" not in d.reason_codes:
+                        d.reason_codes = list(d.reason_codes) + ["explicit_tx_id_match"]
             return d
+
     d = _classify_other(text, history)
     if injection_attempt:
         d.human_review_required = True
         d.reason_codes = list(d.reason_codes) + ["prompt_injection_attempt"]
+    # Explicit TX-ID override applies to the "other" bucket too
+    explicit = _find_explicit_tx_id(text, history)
+    if explicit is not None:
+        d.relevant_transaction_id = explicit.transaction_id
+        if d.evidence_verdict == EvidenceVerdict.insufficient_data:
+            d.evidence_verdict = EvidenceVerdict.consistent
+            if "explicit_tx_id_match" not in d.reason_codes:
+                d.reason_codes = list(d.reason_codes) + ["explicit_tx_id_match"]
     return d
