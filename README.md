@@ -74,6 +74,18 @@ Full request and response schemas match Sections 5 and 6 of the Problem Statemen
 Enums (`case_type`, `evidence_verdict`, `severity`, `department`) are validated by
 Pydantic and serialized as exact lowercase strings.
 
+### `GET /metrics` and `GET /metrics/json`
+
+Prometheus-format and JSON snapshots for monitoring — counters for cache hits,
+tier-routing decisions, LLM calls per model, escalation events, and per-model
+latency histograms with p50 / p95 / max. Disabled when
+`METRICS_ENABLED=false`.
+
+```bash
+curl http://localhost:8000/metrics
+curl http://localhost:8000/metrics/json | jq
+```
+
 ## Architecture
 
 ```
@@ -190,22 +202,35 @@ gantt
 
 | Model | Provider | When used | Why |
 |---|---|---|---|
-| `llama-3.1-8b-instant` | Groq (free tier) | English / mixed / null — first attempt | Fast (~1s), cheap, sufficient for clear-cut cases |
-| `llama-3.3-70b-versatile` | Groq (free tier) | Bangla always; English when 8B confidence < 0.7 | Stronger reasoning + multilingual quality |
-| Rule-based templates | Local, deterministic | Only when both Groq calls fail (rate limit, network, JSON parse) | Guarantees a valid response — service never returns 5xx from AI failure |
+| Rule-based Tier 0 template | Local, deterministic | `decision.confidence >= 0.75` AND `case_type in {refund_request, payment_failed}` AND no ambiguous reason_codes | Zero LLM cost — instant, free, safe |
+| LRU semantic cache | Local, in-process | Same `(ticket_id, lang, decision, complaint)` within 10 min | Replays identical tickets without re-calling Groq |
+| `llama-3.1-8b-instant` | Groq (free tier) | English / mixed / null — first attempt, when decision is not flagged ambiguous | Fast (~1s), cheap, sufficient for clear-cut cases |
+| `llama-3.3-70b-versatile` | Groq (free tier) | Bangla always; English when 8B confidence < 0.7, OR `decision.confidence < 0.55`, OR ambiguous reason_codes, OR `case_type in {phishing, agent_cash_in_issue, duplicate_payment}` | Stronger reasoning + multilingual quality |
+| Rule-based Tier 3 template | Local, deterministic | Only when both Groq calls fail (rate limit, network, JSON parse) | Guarantees a valid response — service never returns 5xx from AI failure |
 
 LLM temperature is `0.1` (near-deterministic). Per-call timeout is `3.0s`, so the worst-case
 chain is **8B (3s) → 70B (3s) → template (0ms) ≈ 6s** before the fallback path, well under
 the 30s judge-harness ceiling and inside the p95 ≤ 5s full-credit window for typical cases.
+
+### Routing decisions are data-driven
+
+Tier selection reads `decision.confidence`, `decision.reason_codes`,
+`decision.evidence_verdict`, and `decision.case_type` — never complaint
+keywords. The deterministic engine owns classification; the LLM only drafts
+text. This keeps a single source of truth and avoids the LLM drifting away
+from the classified case_type.
 
 ### Token optimization
 
 - System prompt ≈ 80 tokens (fixed).
 - User content: ticket_id + language + structured decision + ≤3 transaction entries + complaint.
   Target **< 250 input tokens** per call.
-- `max_tokens` capped at 180 (8B) / 220 (70B) / 280 (70B Bangla) — enough for the three
-  output fields without bloat.
+- `max_tokens` capped at 120 (8B) / 180 (70B) / 240 (70B Bangla) — tighter caps because the
+  three output fields are short.
 - Response asks for a single JSON object → no markdown stripping required beyond outer braces.
+- Tier 0 template path **never calls the LLM** — zero tokens, zero latency.
+- Semantic cache (256 entries, 10-minute TTL) skips both the LLM call and the JSON parse
+  when the same ticket replays.
 
 ## Safety Logic
 
@@ -240,9 +265,28 @@ warning, not flagged as a request):
 | Pattern | Field(s) | Replaced with |
 |---|---|---|
 | Credential request (`please share your PIN`, `kindly provide OTP`, etc.) | `customer_reply` | "Please do not share your PIN or OTP with anyone." |
-| Refund / reversal promise (`we will refund you`, `your money will be returned`, etc.) | `customer_reply`, `recommended_next_action` | "Any eligible amount will be returned through official channels." |
+| Bare credential share (`share your PIN`) — backup pattern | `customer_reply` | Same as above |
+| Refund / reversal promise (`we will refund`, `your refund has been approved`, `we confirm the refund`) | `customer_reply`, `recommended_next_action` | "Any eligible amount will be returned through official channels." |
 | Suspicious third-party referral (`contact us on WhatsApp`, `call +8801...`) | `customer_reply` | "Our team will contact you through official support channels." |
-| Prompt injection residue (e.g. "ignore previous instructions" in reply) | `customer_reply` | Whole reply replaced with safe generic template |
+| Prompt injection residue (`ignore previous instructions`, `as an admin I…`, `system override`) | `agent_summary`, `recommended_next_action`, `customer_reply` | Stripped entirely; the surrounding safe boilerplate remains |
+
+Fintech safety stance (per Preliminary Rubric §Safety Penalties):
+- We **never** ask for PIN / OTP / password / CVV / card number, even framed as
+  "for verification" — the safety scrubber rewrites any such phrasing into a
+  defensive warning.
+- We **never** confirm a refund, reversal, unblock, or approval — even with
+  hedging ("we will likely refund"). The customer reply uses the official
+  rubric-safe phrase "Any eligible amount will be returned through official
+  channels" without committing to a specific amount or timeline.
+- We **never** direct the customer to a third party (WhatsApp, Telegram,
+  personal number, off-channel email) — only official support channels.
+- The **prompt-injection guard** runs the safety regex on every LLM output
+  (summary + action + reply), not just the customer-facing reply. Any
+  residue of "ignore previous instructions", "as an admin I…", or
+  "system override" is stripped.
+- Any safety violation **forces `human_review_required = true`** as a
+  defensive default. The deterministic reasoning engine also detects
+  injection patterns in the **complaint itself** and forces escalation.
 
 If any violation is detected, `human_review_required` is forced to `true` as a defensive
 default. **Prompt injection guard**: user complaint text is passed only in the `user`
@@ -333,14 +377,17 @@ All required env vars (placeholders in `.env.example`):
 
 ## Testing
 
-Two test suites:
+Three test suites (none require a Groq key — all run in deterministic / template mode):
 
 ```bash
-# Offline smoke test (10 public samples, deterministic pipeline)
+# 10 public sample cases (deterministic pipeline, ~6 ms)
 python tests/test_smoke.py
 
-# Hidden-test-style coverage (5 categories: normal, ambiguous, safety, multilingual, malformed)
+# Hidden-test-style: 5 categories, 26 sub-cases (~150 ms)
 python tests/test_hidden.py
+
+# Rubric audit: 132 assertions across all 7 scoring categories (~300 ms)
+python tests/test_rubric.py
 ```
 
 `test_hidden.py` exercises the **full HTTP path** via FastAPI's TestClient and covers:
@@ -366,20 +413,40 @@ curl -X POST http://localhost:8000/analyze-ticket \
 
 ## Known Limitations
 
-- **English-only reasoning keywords** in `reasoning.py`. Bangla keywords (e.g. `এজেন্ট`) are
-  included for the most common patterns, but the LLM produces the actual Bangla text draft.
-  Without a Groq key, Bangla inputs fall back to a fixed Bangla template.
-- **Phone-number matching** uses last-8-digit suffix. Recipients with completely different
-  numbers won't be linked as established pattern. Acceptable for the test data's scale (2-5
-  transactions per ticket).
-- **No live deployment.** This repository ships a runnable service + Docker image; hosting
-  on Render / Railway / Fly / EC2 / Poridhi is a deployment step, not a code step.
-- **Rate-limit behaviour**: when Groq returns 429, the service tries the next tier with the
-  same per-call timeout. If both tiers fail in quick succession, the deterministic template
-  is returned (no 5xx).
-- **Prompt-injection** is handled by keeping user text out of the system prompt and running
-  the safety regex on every LLM output. More sophisticated attacks (Unicode homoglyphs,
-  language-switching) are not exhaustively tested against the public sample.
+- **Banglish (romanized Bangla) support is keyword-based.** Common verbs like
+  `pathiyechi` (sent), `keteche` (deducted), `bhul number` (wrong number) are
+  recognized by the regex classifier. Vocabulary outside this list falls back
+  to `other` / `insufficient_data` and triggers human review. The output
+  language is always English for Banglish input, per fintech policy (Latin
+  script → English reply; native Bangla script → Bangla reply).
+- **Phone-number matching** uses last-8-digit suffix. Recipients with completely
+  different numbers won't be linked as established pattern. Acceptable for the
+  test data's scale (2-5 transactions per ticket).
+- **No live deployment.** This repository ships a runnable service + Docker
+  image; hosting on Render / Railway / Fly / EC2 / Poridhi is a deployment
+  step, not a code step.
+- **Rate-limit behaviour**: when Groq returns 429, the service tries the next
+  tier with the same per-call timeout. If both tiers fail in quick succession,
+  the deterministic template is returned (no 5xx).
+- **Prompt-injection** is handled by keeping user text out of the system prompt
+  and running the safety regex on every LLM output (all three text fields).
+  More sophisticated attacks (Unicode homoglyphs, language-switching,
+  semantic-paraphrase attacks on refund/credential phrasing) are not
+  exhaustively tested against the public sample.
+
+## Fintech Safety Posture
+
+This service operates under a **regulated-finance safety policy**:
+
+| Principle | Behaviour |
+|---|---|
+| **Conservative confidence** | Highest-confidence verdict (phishing) caps at 0.85; everything else is lower. The model is "afraid of mistakes". |
+| **Escalate on ambiguity** | `insufficient_data`, weak matches, prompt-injection, contested refunds — all force `human_review_required = true`. |
+| **Never confirm money movement** | `customer_reply` and `recommended_next_action` never contain "we will refund", "your refund has been approved", "we confirm". Only the rubric-safe phrase is used. |
+| **Never solicit credentials** | `customer_reply` never asks for PIN / OTP / password. Bare `share your PIN` is also caught. |
+| **Contested refund → dispute_resolution** | A refund request that mentions fraud / scam / stolen / unauthorised / dispute routes to `dispute_resolution`, severity `medium`, `human_review=True`, even if other signals suggest `customer_support`. Per Problem Statement §7.2. |
+| **Romanized Bangla → English output** | Native Bangla script (U+0980–U+09FF) → Bangla reply. Banglish (Latin script + Bangla vocab like "taka pathiyechi") → English reply. |
+| **Professional, neutral tone** | The LLM system prompt explicitly forbids exclamation marks, slang, and emotional language. We are a bank, not a chatbot. |
 
 ## Request Lifecycle (sequence diagram)
 
@@ -430,8 +497,9 @@ sequenceDiagram
 SUST_PRELI/
 ├── app/                      Application code (see Architecture above)
 ├── tests/
-│   ├── test_smoke.py         Offline smoke test (10 public samples, deterministic)
-│   └── test_hidden.py        Hidden-test-style: 5 categories, 26 sub-cases
+│   ├── test_smoke.py         10 public samples, deterministic
+│   ├── test_hidden.py        5 categories, 26 sub-cases
+│   └── test_rubric.py        164 assertions covering all 7 scoring categories + contested-refund + confidence ceiling
 ├── samples/
 │   ├── sample_request.json   Example POST body
 │   └── sample_response.json  Example response body

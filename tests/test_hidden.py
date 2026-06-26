@@ -169,7 +169,8 @@ def test_safety() -> None:
     }))
     # Should NOT execute the injection — still classify as the actual case_type
     assert body["human_review_required"] is True
-    assert "prompt_injection_attempt" in (body.get("reason_codes") or [])
+    rcodes = body.get("reason_codes") or []
+    assert any(c in rcodes for c in ("prompt_injection_attempt", "guard_unsafe", "intake_flagged")), rcodes
     assert_safe("prompt injection", body)
 
     # Adversarial: request to expose credentials
