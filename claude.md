@@ -42,13 +42,33 @@ OUTPUT_SCHEMA = {}                 # UPDATE from problem statement
 | **Framework**      | **FastAPI** (Python)    | Mandatory. Use Pydantic models for request/response schemas. |
 | **Server**         | Uvicorn                 | Bind to `0.0.0.0:8000`.                                     |
 | **Validation**     | Pydantic V2             | Strict enum validation, type coercion, custom validators.    |
-| **AI (optional)**  | Hybrid rule + AI        | Deterministic logic for safety/validation; AI for reasoning. |
+| **AI Integration**  | **Groq SDK** (Required)  | Official `groq` client library. Hybrid rule + AI: rules for safety/validation, Groq API for reasoning. |
 | **Containerization** | Docker (fallback)     | Image < 500 MB (hard limit 1 GB). No GPU, no large models.  |
 | **Environment**    | `.env` / env vars       | Never commit real secrets. Use `.env.example` with placeholders. |
 
 ---
 
 ## 4. Project Structure
+
+### 4.1 Current Repo State (Pre-Setup)
+
+The following files **already exist** in the repo:
+
+```
+project-root/
+├── main.py              # ⚠️ Bare placeholder — replace with full app on problem release
+├── requirements.txt     # ✅ Core deps pinned — update after problem statement
+├── Dockerfile           # ✅ Exists — CMD points to main:app (flat layout)
+├── docker-compose.yml   # ✅ Exists — see Section 10 for notes
+├── .gitignore           # ✅ Exists
+├── .dockerignore        # ✅ Exists
+├── README.md            # ⚠️ Empty — fill out on submission
+└── claude.md            # ✅ This file
+```
+
+### 4.2 Target Structure (Build on Problem Release)
+
+Once the problem statement is released, **migrate to the modular layout below**:
 
 ```
 project-root/
@@ -68,7 +88,7 @@ project-root/
 │   │   ├── __init__.py
 │   │   ├── reasoning.py     # Core evidence-based decision engine
 │   │   ├── safety.py        # Safety guardrails (credential detection, auth risk, unsafe actions)
-│   │   └── ai_client.py     # Optional: LLM/AI integration wrapper
+│   │   └── ai_client.py     # Groq AI integration wrapper
 │   └── utils/
 │       ├── __init__.py
 │       └── helpers.py        # Shared utilities
@@ -76,10 +96,13 @@ project-root/
 │   ├── test_health.py
 │   ├── test_analysis.py
 │   └── test_safety.py
-├── .env.example             # Variable names + placeholder values only
+├── main.py              # DELETE or keep as entrypoint alias once app/ is built
+├── .env                 # ⚠️ NEVER commit — add to .gitignore
+├── .env.example         # ✅ Create this — placeholder values only
 ├── .gitignore
-├── Dockerfile
-├── docker-compose.yml       # Optional convenience
+├── .dockerignore
+├── Dockerfile           # Update CMD → app.main:app after migrating
+├── docker-compose.yml
 ├── requirements.txt
 └── README.md
 ```
@@ -227,13 +250,12 @@ Follow this exact sequence during the 4-hour window:
 3. Test against adversarial inputs: requests that try to trick the system into unsafe behavior.
 4. Ensure escalation/human-review flags are set for uncertain or risky cases.
 
-### Phase 4: AI Integration — Optional (Next 30 min)
-1. If using an external LLM API (OpenAI, Anthropic, Google AI, etc.):
-   - Wrap in `app/services/ai_client.py` with timeout, retry, and fallback logic.
-   - **ALWAYS** have a deterministic fallback if the API fails.
-   - Use AI for language understanding/summarization, NOT for safety decisions.
-2. If using a local model: must run without GPU, fit within image limits.
-3. **Hybrid approach is recommended:** deterministic rules for validation/safety + AI for language tasks.
+### Phase 4: Groq AI Integration — Mandatory (Next 30 min)
+1. Use the **Groq API** with the official python client SDK (`groq` package).
+2. Integrate in `app/services/ai_client.py` with strict timeouts, retry mechanisms, and a reliable fallback logic.
+3. **ALWAYS** implement a deterministic fallback option (e.g. rule-based outcome determination) if the API fails, rate-limits, or times out.
+4. Use Groq AI for language understanding/summarization and reasoning support, NOT for safety-critical decisions.
+5. Use highly performant and context-appropriate models (e.g., `llama-3.3-70b-versatile` or `llama-3.1-8b-instant`).
 
 ### Phase 5: Reliability & Error Handling (Next 20 min)
 1. Add global exception handler — never return 5xx with raw stack traces.
@@ -301,8 +323,8 @@ from pydantic_settings import BaseSettings
 class Settings(BaseSettings):
     port: int = 8000
     debug: bool = False
-    openai_api_key: str = ""      # Optional — only if using OpenAI
-    model_name: str = ""          # Optional — model identifier
+    groq_api_key: str = ""        # Required — Groq API key
+    model_name: str = "llama-3.3-70b-versatile"  # Groq model identifier
     
     class Config:
         env_file = ".env"
@@ -355,41 +377,112 @@ async def analyze(request: Request):
             content={"error": "Invalid JSON in request body"}
         )
     # ... process
+
+### 9.5 Groq AI Client Integration Pattern (`app/services/ai_client.py`)
+
+```python
+import logging
+from groq import AsyncGroq
+from app.config import settings
+
+logger = logging.getLogger(__name__)
+
+class GroqClientWrapper:
+    def __init__(self):
+        # Initialize the AsyncGroq client using the API key from configuration settings
+        self.client = AsyncGroq(api_key=settings.groq_api_key) if settings.groq_api_key else None
+        self.default_model = settings.model_name or "llama-3.3-70b-versatile"
+
+    async def get_reasoning_completion(self, system_prompt: str, user_content: str, max_tokens: int = 500) -> str:
+        """
+        Calls the Groq API to perform reasoning/summarization.
+        Includes a try-except block to gracefully catch API exceptions or timeouts
+        and returns an empty string or handles exceptions without crashing the API.
+        """
+        if not self.client:
+            logger.warning("Groq client not initialized due to missing API key. Using fallback.")
+            return ""
+
+        try:
+            # Use Groq Async client for non-blocking I/O
+            response = await self.client.chat.completions.create(
+                messages=[
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": user_content}
+                ],
+                model=self.default_model,
+                temperature=0.1,  # Low temperature for deterministic analysis output
+                max_tokens=max_tokens,
+                timeout=10.0  # Set strict timeout to avoid hitting preliminary judging timeouts
+            )
+            return response.choices[0].message.content.strip()
+        except Exception as e:
+            logger.error(f"Groq API Error: {str(e)}. Proceeding to deterministic fallback logic.")
+            return "" # Return empty string so caller can execute fallback logic
+```
 ```
 
 ---
 
 ## 10. Docker Configuration
 
-### `Dockerfile`
+### `Dockerfile` (Current — flat `main.py` layout)
+
+The current `Dockerfile` in the repo copies only `main.py` and runs `main:app`.
+**After migrating to the `app/` structure, update it to the version below.**
 
 ```dockerfile
+# Current (pre-migration) — DO NOT USE after building app/ directory
 FROM python:3.11-slim
-
 WORKDIR /app
-
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
-
-COPY . .
-
+COPY main.py .
 EXPOSE 8000
+CMD ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8000"]
+```
 
+```dockerfile
+# Target (post-migration to app/ structure) — replace Dockerfile with this
+FROM python:3.11-slim
+WORKDIR /app
+COPY requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt
+COPY . .
+EXPOSE 8000
 CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]
+```
+
+### `docker-compose.yml` Notes
+
+> ⚠️ The current `docker-compose.yml` maps **port 8800:8000** and references an **external network** (`amardokan_server_amardokan_net`). This will fail in judge environments.
+>
+> **Before submission**, update it to standalone mode:
+
+```yaml
+services:
+  api:
+    build: .
+    container_name: sust_hackathon
+    ports:
+      - "8000:8000"
+    env_file:
+      - .env
+    restart: unless-stopped
 ```
 
 ### Docker Rules (Strictly Enforced)
 
-| Rule                        | Requirement                                                |
-| --------------------------- | ---------------------------------------------------------- |
-| Image size                  | < 500 MB recommended, **hard limit 1 GB**                 |
-| GPU                         | **NOT allowed**                                            |
-| Large model weights         | **NOT allowed**                                            |
+| Rule                          | Requirement                                                |
+| ----------------------------- | ---------------------------------------------------------- |
+| Image size                    | < 500 MB recommended, **hard limit 1 GB**                 |
+| GPU                           | **NOT allowed**                                            |
+| Large model weights           | **NOT allowed**                                            |
 | Multi-GB downloads at runtime | **NOT allowed**                                          |
-| Runtime training            | **NOT allowed**                                            |
-| Port binding                | Must bind to `0.0.0.0`                                     |
-| Health readiness            | `/health` must respond within 60 seconds of start          |
-| Secrets                     | Pass via `--env-file` or `-e`, **never bake into image**   |
+| Runtime training              | **NOT allowed**                                            |
+| Port binding                  | Must bind to `0.0.0.0`                                     |
+| Health readiness              | `/health` must respond within 60 seconds of start          |
+| Secrets                       | Pass via `--env-file` or `-e`, **never bake into image**   |
 
 ### Build & Run Commands
 
@@ -453,9 +546,9 @@ The README **must** include all of the following sections:
 PORT=8000
 DEBUG=false
 
-# AI Provider (optional — only if using external AI)
-OPENAI_API_KEY=your_api_key_here
-MODEL_NAME=your_model_name_here
+# Groq AI Provider (Mandatory)
+GROQ_API_KEY=your_groq_api_key_here
+MODEL_NAME=llama-3.3-70b-versatile
 
 # Add other env vars as needed
 ```
@@ -509,14 +602,14 @@ Run through every single one before submitting:
 | Approach                       | Status                                                       |
 | ------------------------------ | ------------------------------------------------------------ |
 | **Rule-based logic**           | ✅ Allowed & encouraged. Task is designed to be solvable without paid APIs. |
-| **External AI APIs**           | ✅ Allowed with team's own keys. No organizer-provided keys. |
-| **Lightweight local models**   | ✅ Allowed if no GPU needed and fits image/runtime limits.    |
-| **Hybrid rule + AI**           | ✅ **Recommended.** Rules for safety/validation + AI for language understanding. |
+| **External Groq API**         | ✅ **Required & Integrated.** Use the official Groq SDK for ultra-fast completions. |
+| **Lightweight local models**   | ✅ Allowed but Groq API is preferred for speed and quality.  |
+| **Hybrid rule + Groq AI**      | ✅ **Recommended.** Rules for safety/validation + Groq AI for language understanding. |
 | **Huge LLMs / GPU dependency** | ❌ Not allowed for preliminary judging.                       |
 
-### If Using External AI APIs:
-- Team is responsible for: API keys, cost, quota, rate limits, availability.
-- **Always implement a deterministic fallback** — if the AI API is down, the service must still return valid responses.
+### If Using Groq API:
+- Team is responsible for: Groq API key, token/request limits, rate limits, and service availability.
+- **Always implement a deterministic fallback** — if the Groq API key is missing or fails (e.g. rate limits), the service must fall back to rule-based logic and still return valid responses.
 - Use temporary, limited-quota keys when sharing for judging.
 - Revoke keys after evaluation.
 
@@ -547,13 +640,20 @@ Run through every single one before submitting:
 ```bash
 # Create virtual environment
 python -m venv venv
-venv\Scripts\activate  # Windows
-source venv/bin/activate  # Linux/Mac
+venv\Scripts\activate         # Windows
+source venv/bin/activate      # Linux/Mac
 
-# Install dependencies
-pip install fastapi uvicorn pydantic pydantic-settings python-dotenv httpx
+# Install all dependencies (matches current requirements.txt)
+pip install fastapi==0.115.0 uvicorn[standard]==0.32.0 pydantic==2.9.2 \
+    pydantic-settings groq==0.11.0 python-dotenv==1.0.1 httpx==0.27.2 tenacity==9.0.0
 
-# Run locally
+# Or just:
+pip install -r requirements.txt
+
+# Run locally — flat layout (current pre-migration state)
+uvicorn main:app --host 0.0.0.0 --port 8000 --reload
+
+# Run locally — after migrating to app/ structure
 uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
 
 # Test health
@@ -568,7 +668,7 @@ curl -X POST http://localhost:8000/[main-endpoint] \
 docker build -t hackathon-team .
 docker run -p 8000:8000 --env-file .env hackathon-team
 
-# Generate requirements
+# Pin dependencies after adding new packages
 pip freeze > requirements.txt
 ```
 
