@@ -9,7 +9,7 @@ from fastapi.responses import JSONResponse
 
 from app.models import AnalyzeRequest, AnalyzeResponse
 from app.services import ai_client, reasoning, safety
-from app.utils.language import detect_language
+from app.utils.language import detect_language, is_romanized_bangla
 
 logger = logging.getLogger(__name__)
 
@@ -28,6 +28,10 @@ async def analyze_ticket(req: AnalyzeRequest) -> AnalyzeResponse:
       5. emit schema-valid response
     """
     lang = detect_language(req.language.value if req.language else None, req.complaint)
+    # Fintech policy: romanized Bangla (Banglish) → English output.
+    # Only native Bangla script → Bangla output.
+    if is_romanized_bangla(req.complaint) and lang != "bn":
+        lang = "en"
 
     decision = reasoning.investigate(req.complaint, req.transaction_history, req.user_type)
 
