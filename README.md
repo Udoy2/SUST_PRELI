@@ -1,10 +1,20 @@
 # QueueStorm Investigator
+Team Name: Viltrumites
 
 AI/API copilot for digital finance support teams — SUST CSE Carnival 2026 preliminary round.
 Reads a customer complaint **and** recent transaction history, returns a single structured
 JSON response that classifies, routes, and drafts a safe reply.
 
-> Built to the Preliminary Problem Statement, Evaluation Rubric, and Team Instructions Manual.
+## Diagrams
+
+Visual index of the architecture (all rendered natively by GitHub from Mermaid source):
+
+1. **[Pipeline](#pipeline)** — end-to-end request flow with deterministic vs LLM stages.
+2. **[LLM Escalation Chain](#llm-escalation-chain)** — 8B → 70B → template fallback rules.
+3. **[Latency Budget](#latency-budget)** — gantt chart of per-call and total p95.
+4. **[Safety Logic](#safety-logic)** — post-LLM scrubber for credential / refund / referral violations.
+5. **[Evidence Reasoning](#evidence-reasoning)** — how the deterministic engine picks `case_type` and `relevant_transaction_id`.
+6. **[Request Lifecycle](#request-lifecycle-sequence-diagram)** — sequence diagram of a single request.
 
 ## Quickstart
 
@@ -84,31 +94,97 @@ app/
 
 ### Pipeline
 
+```mermaid
+flowchart TD
+    A([POST /analyze-ticket]) --> B[Pydantic v2 validation<br/>422 on bad input, 400 on malformed JSON]
+    B --> C[Language detection<br/>field-first, then Unicode script]
+    C --> D[Deterministic reasoning<br/>case_type, evidence_verdict, severity,<br/>department, txn_id, human_review, reason_codes<br/>PURE PYTHON — no LLM]
+    D --> E{Bangla?}
+    E -- yes --> F[Groq: 70B<br/>~2s]
+    E -- no --> G[Groq: 8B<br/>~1s]
+    G --> H{confidence >= 0.7?}
+    H -- yes --> I[Use 8B output<br/>summary + action + reply]
+    H -- no --> F
+    F --> J{success?}
+    J -- yes --> K[Use 70B output]
+    J -- no --> L[Rule-based template<br/>0ms — always succeeds]
+    I --> M[Safety scrubber<br/>credential / refund / referral / injection<br/>post-LLM regex check]
+    K --> M
+    L --> M
+    M --> N[JSON response<br/>Pydantic v2, exact field names + enums]
+    N --> O([200 OK])
+
+    classDef deterministic fill:#d4edda,stroke:#155724,color:#155724
+    classDef llm fill:#fff3cd,stroke:#856404,color:#856404
+    classDef fallback fill:#f8d7da,stroke:#721c24,color:#721c24
+    class B,C,D,M,N deterministic
+    class G,F,I,K llm
+    class L fallback
 ```
-POST /analyze-ticket
-  │
-  ▼
-1. validate (Pydantic) ── 422 on bad input, 400 on malformed JSON
-  │
-  ▼
-2. detect_language(field or script)
-  │
-  ▼
-3. reasoning.investigate()  ──► case_type, evidence_verdict,
-  │                            severity, department, txn_id,
-  │                            human_review_required, reason_codes
-  │                            (all deterministic, zero LLM)
-  ▼
-4. ai_client.generate_draft() ──► summary, action, reply, confidence
-  │                                  8B first → 70B on conf < 0.7
-  │                                  Bangla → 70B direct
-  │                                  → deterministic template if all LLMs fail
-  ▼
-5. safety.check() ──► scrub credential / refund / referral violations,
-  │                    force human_review_required=True if any found
-  ▼
-6. JSON response (Pydantic v2, exact field names + enums)
+
+**Stage responsibilities:**
+
+| # | Stage | Tech | Latency | Output |
+|---|---|---|---|---|
+| 1 | Validate | Pydantic v2 | <1 ms | 422 on bad input |
+| 2 | Detect language | regex | <1 ms | `en` / `bn` / `mixed` / null |
+| 3 | Reason | Pure Python | ~2 ms | 7 deterministic fields |
+| 4 | Draft text | Groq 8B → 70B → template | 0–6 s | summary + action + reply + confidence |
+| 5 | Scrub safety | regex | <1 ms | rewrite + force human_review |
+| 6 | Serialize | Pydantic v2 | <1 ms | final JSON |
+
+### LLM Escalation Chain
+
+```mermaid
+flowchart LR
+    REQ([request]) --> LANG{language == bn?}
+    LANG -- yes --> S70[70B<br/>llama-3.3-70b-versatile]
+    LANG -- no --> S8[8B<br/>llama-3.1-8b-instant]
+    S8 --> CONF{confidence<br/>>= 0.7?}
+    CONF -- yes --> OK8([use 8B output])
+    CONF -- no --> S70
+    S70 --> OK70([use 70B output])
+    S70 -.fail.-> TEMPL[Rule-based template<br/>always succeeds]
+    S8 -.fail.-> TEMPL
+    TEMPL -.-> OKT([use template output])
+
+    classDef fast fill:#d4edda,stroke:#155724,color:#155724
+    classDef strong fill:#fff3cd,stroke:#856404,color:#856404
+    classDef safety fill:#f8d7da,stroke:#721c24,color:#721c24
+    class S8,OK8 fast
+    class S70,OK70 strong
+    class TEMPL,OKT safety
 ```
+
+**Why this routing:**
+
+- **Bangla → 70B direct.** 8B's Bangla quality is weak; one wasted call costs latency without buying accuracy.
+- **English/mixed/null → 8B first.** Most tickets are simple; 8B handles them in ~1s and stops the chain.
+- **Low confidence → escalate.** The model rates its own answer; below `CONFIDENCE_THRESHOLD` (default 0.7) we try 70B before falling back.
+- **Both fail → template.** Groq rate-limit, network blip, or malformed JSON all skip to a hand-written safe reply. The endpoint **never** returns 5xx from an AI failure.
+
+### Latency Budget
+
+```mermaid
+gantt
+    title p95 latency budget (target <= 5s full credit)
+    dateFormat X
+    axisFormat %S s
+    section Worst case
+    8B call (timeout)        :a1, 0, 3000
+    70B call (timeout)       :a2, 3000, 6000
+    Template (instant)       :a3, 6000, 6001
+    section Typical English
+    8B call (success)        :b1, 0, 1000
+    Serialize                :b2, 1000, 1005
+    section Typical Bangla
+    70B call (success)       :c1, 0, 2000
+    Serialize                :c2, 2000, 2005
+```
+
+- **Per-call timeout:** 3.0s (configurable via `PER_CALL_TIMEOUT_S`).
+- **Hard ceiling:** 30s (FastAPI default; never hit in practice).
+- **p95 full credit:** ≤5s.
 
 ## MODELS
 
@@ -133,6 +209,29 @@ the 30s judge-harness ceiling and inside the p95 ≤ 5s full-credit window for t
 
 ## Safety Logic
 
+```mermaid
+flowchart LR
+    LLM([LLM draft<br/>summary + action + reply]) --> S1{credential<br/>request?}
+    S1 -- yes --> R1[Rewrite to safe warning<br/>force human_review = true]
+    S1 -- no --> S2{refund<br/>promise?}
+    S2 -- yes --> R2[Rewrite to official channels<br/>force human_review = true]
+    S2 -- no --> S3{suspicious<br/>referral?}
+    S3 -- yes --> R3[Rewrite to official contact<br/>force human_review = true]
+    S3 -- no --> S4{injection<br/>residue?}
+    S4 -- yes --> R4[Replace reply entirely<br/>force human_review = true]
+    S4 -- no --> OK([Pass through unchanged])
+    R1 --> OUT([Final response])
+    R2 --> OUT
+    R3 --> OUT
+    R4 --> OUT
+    OK --> OUT
+
+    classDef violation fill:#f8d7da,stroke:#721c24,color:#721c24
+    classDef safe fill:#d4edda,stroke:#155724,color:#155724
+    class S1,S2,S3,S4 violation
+    class R1,R2,R3,R4,OK,OUT safe
+```
+
 Implemented in [`app/services/safety.py`](app/services/safety.py). Runs **after** every
 LLM call, **before** the response is returned. Catches and rewrites (English + Bangla
 patterns; uses a 30-char negation window so "do not share your PIN" is preserved as a
@@ -156,6 +255,44 @@ The smoke test (`python tests/test_smoke.py`) exercises both safe boilerplate (p
 through) and adversarial examples (caught and rewritten) against the rubric's penalty table.
 
 ## Evidence Reasoning
+
+```mermaid
+flowchart TD
+    T([complaint text]) --> P{pattern match}
+    P -- phishing keywords --> C1[phishing_or_social_engineering<br/>critical / fraud_risk]
+    P -- duplicate keywords --> C2[duplicate_payment<br/>high / payments_ops]
+    P -- payment_failed keywords --> C3[payment_failed<br/>high / payments_ops]
+    P -- wrong_transfer keywords --> C4{wrong_transfer<br/>look up in history}
+    C4 --> A1{>=2 amount matches<br/>distinct recipients?}
+    A1 -- yes --> V1[insufficient_data<br/>txn = null]
+    A1 -- no --> A2{established recipient<br/>>=2 prior transfers?}
+    A2 -- yes --> V2[inconsistent<br/>medium severity]
+    A2 -- no --> V3[consistent<br/>txn = top match]
+    P -- settlement keywords<br/>or merchant --> C5[merchant_settlement_delay<br/>medium / merchant_ops]
+    P -- cash_in / agent --> C6[agent_cash_in_issue<br/>high / agent_ops]
+    P -- refund keywords --> C7[refund_request<br/>low / customer_support]
+    P -- no match --> C8[other<br/>low / customer_support]
+
+    C1 --> INJ{injection<br/>attempt?}
+    C2 --> INJ
+    C3 --> INJ
+    C4 --> INJ
+    C5 --> INJ
+    C6 --> INJ
+    C7 --> INJ
+    C8 --> INJ
+    INJ -- yes --> HR[human_review = true<br/>+ reason_code]
+    INJ -- no --> OUT([decision])
+
+    classDef crit fill:#f8d7da,stroke:#721c24,color:#721c24
+    classDef high fill:#fff3cd,stroke:#856404,color:#856404
+    classDef low fill:#d4edda,stroke:#155724,color:#155724
+    classDef meta fill:#e2e3e5,stroke:#383d41,color:#383d41
+    class C1 crit
+    class C2,C3,C4,C5,C6 high
+    class C7,C8 low
+    class INJ,HR,OUT meta
+```
 
 Implemented in [`app/services/reasoning.py`](app/services/reasoning.py). Pure Python,
 no LLM. Classifies each ticket into one of:
@@ -243,6 +380,49 @@ curl -X POST http://localhost:8000/analyze-ticket \
 - **Prompt-injection** is handled by keeping user text out of the system prompt and running
   the safety regex on every LLM output. More sophisticated attacks (Unicode homoglyphs,
   language-switching) are not exhaustively tested against the public sample.
+
+## Request Lifecycle (sequence diagram)
+
+```mermaid
+sequenceDiagram
+    participant J as Judge harness
+    participant F as FastAPI
+    participant V as Pydantic
+    participant R as Reasoning
+    participant L as Language
+    participant G as Groq
+    participant S as Safety
+    participant T as Template
+
+    J->>F: POST /analyze-ticket + JSON body
+    F->>V: parse + validate
+    alt invalid input
+        V-->>F: ValidationError
+        F-->>J: 422 sanitized error
+    else valid
+        V->>L: detect language
+        L-->>R: en / bn / mixed
+        R-->>F: Decision (7 fields)
+        alt language == bn
+            F->>G: chat(70B, prompt)
+        else
+            F->>G: chat(8B, prompt)
+            opt confidence < 0.7
+                F->>G: chat(70B, prompt)
+            end
+        end
+        alt Groq failed
+            F->>T: deterministic template
+        end
+        F->>S: scrub summary + action + reply
+        alt violation found
+            S-->>F: rewritten + human_review=true
+        else clean
+            S-->>F: pass through
+        end
+        F-->>J: 200 OK + JSON response
+    end
+```
 
 ## Files
 
