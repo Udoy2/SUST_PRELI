@@ -646,7 +646,7 @@ The README **must** include all of the following sections:
 
 ## AI/Model Usage
 - Approach: **Hybrid rule-based + dual-LLM** (Groq + Gemini, free tiers)
-- Language routing: `en` → Groq `llama-3.3-70b-versatile`; `bn/mixed/null` → Gemini `gemini-1.5-flash`
+- Language routing: `en` → Groq `llama-3.3-70b-versatile`; `bn/mixed/null` → Gemini `gemini-2.5-flash`
 - Fallback chain: Gemini → Groq 70B → Groq 8B → Rule-based
 - LLM used only for text generation (`agent_summary`, `recommended_next_action`, `customer_reply`)
 - All classification decisions (`case_type`, `evidence_verdict`, etc.) are rule-based and deterministic
