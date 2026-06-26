@@ -74,6 +74,18 @@ Full request and response schemas match Sections 5 and 6 of the Problem Statemen
 Enums (`case_type`, `evidence_verdict`, `severity`, `department`) are validated by
 Pydantic and serialized as exact lowercase strings.
 
+### `GET /metrics` and `GET /metrics/json`
+
+Prometheus-format and JSON snapshots for monitoring — counters for cache hits,
+tier-routing decisions, LLM calls per model, escalation events, and per-model
+latency histograms with p50 / p95 / max. Disabled when
+`METRICS_ENABLED=false`.
+
+```bash
+curl http://localhost:8000/metrics
+curl http://localhost:8000/metrics/json | jq
+```
+
 ## Architecture
 
 ```
@@ -190,22 +202,35 @@ gantt
 
 | Model | Provider | When used | Why |
 |---|---|---|---|
-| `llama-3.1-8b-instant` | Groq (free tier) | English / mixed / null — first attempt | Fast (~1s), cheap, sufficient for clear-cut cases |
-| `llama-3.3-70b-versatile` | Groq (free tier) | Bangla always; English when 8B confidence < 0.7 | Stronger reasoning + multilingual quality |
-| Rule-based templates | Local, deterministic | Only when both Groq calls fail (rate limit, network, JSON parse) | Guarantees a valid response — service never returns 5xx from AI failure |
+| Rule-based Tier 0 template | Local, deterministic | `decision.confidence >= 0.75` AND `case_type in {refund_request, payment_failed}` AND no ambiguous reason_codes | Zero LLM cost — instant, free, safe |
+| LRU semantic cache | Local, in-process | Same `(ticket_id, lang, decision, complaint)` within 10 min | Replays identical tickets without re-calling Groq |
+| `llama-3.1-8b-instant` | Groq (free tier) | English / mixed / null — first attempt, when decision is not flagged ambiguous | Fast (~1s), cheap, sufficient for clear-cut cases |
+| `llama-3.3-70b-versatile` | Groq (free tier) | Bangla always; English when 8B confidence < 0.7, OR `decision.confidence < 0.55`, OR ambiguous reason_codes, OR `case_type in {phishing, agent_cash_in_issue, duplicate_payment}` | Stronger reasoning + multilingual quality |
+| Rule-based Tier 3 template | Local, deterministic | Only when both Groq calls fail (rate limit, network, JSON parse) | Guarantees a valid response — service never returns 5xx from AI failure |
 
 LLM temperature is `0.1` (near-deterministic). Per-call timeout is `3.0s`, so the worst-case
 chain is **8B (3s) → 70B (3s) → template (0ms) ≈ 6s** before the fallback path, well under
 the 30s judge-harness ceiling and inside the p95 ≤ 5s full-credit window for typical cases.
+
+### Routing decisions are data-driven
+
+Tier selection reads `decision.confidence`, `decision.reason_codes`,
+`decision.evidence_verdict`, and `decision.case_type` — never complaint
+keywords. The deterministic engine owns classification; the LLM only drafts
+text. This keeps a single source of truth and avoids the LLM drifting away
+from the classified case_type.
 
 ### Token optimization
 
 - System prompt ≈ 80 tokens (fixed).
 - User content: ticket_id + language + structured decision + ≤3 transaction entries + complaint.
   Target **< 250 input tokens** per call.
-- `max_tokens` capped at 180 (8B) / 220 (70B) / 280 (70B Bangla) — enough for the three
-  output fields without bloat.
+- `max_tokens` capped at 120 (8B) / 180 (70B) / 240 (70B Bangla) — tighter caps because the
+  three output fields are short.
 - Response asks for a single JSON object → no markdown stripping required beyond outer braces.
+- Tier 0 template path **never calls the LLM** — zero tokens, zero latency.
+- Semantic cache (256 entries, 10-minute TTL) skips both the LLM call and the JSON parse
+  when the same ticket replays.
 
 ## Safety Logic
 

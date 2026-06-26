@@ -77,7 +77,11 @@ class Metrics:
     def render_prom(self) -> str:
         """Prometheus-ish text exposition. Used by /metrics if enabled."""
         snap = self.snapshot()
-        lines: list[str] = []
+        lines: list[str] = [
+            "# HELP queue_uptime_seconds Process uptime in seconds.",
+            f"# TYPE queue_uptime_seconds gauge",
+            f"queue_uptime_seconds {snap['uptime_s']}",
+        ]
         for k, v in snap["counters"].items():
             lines.append(f"# TYPE {k.split('{')[0]} counter")
             lines.append(f"{k} {v}")
